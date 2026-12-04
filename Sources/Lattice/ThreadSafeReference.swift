@@ -124,13 +124,14 @@ public struct ResultsThreadSafeReference<R: Results>: SendableReference {
 
 extension TableResults {
     public var sendableReference: ResultsThreadSafeReference<TableResults<Element>> {
+        let scopeKey = self.scopeKey
         let whereStatement = self.whereStatement
         // Capture the sort as an existential to avoid a direct SortDescriptor type
         // metadata reference at link time (swift-foundation bug: AllowedComparison
         // metadata not exported on Linux release builds).
         let sortComparator: (any SortComparator)? = self.sortStatement
         return .init { lattice in
-            TableResults(lattice, whereStatement: whereStatement, sortStatement: sortComparator)
+            TableResults(lattice, scopeKey: scopeKey, whereStatement: whereStatement, sortStatement: sortComparator)
         }
     }
 }
@@ -138,10 +139,11 @@ extension TableResults {
 @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
 extension _VirtualResults {
     public var sendableReference: ResultsThreadSafeReference<_VirtualResults<repeat each M, Element>> {
+        let scopeKey = self.scopeKey
         let whereStatement = self.whereStatement
         let sortComparator: (any SortComparator)? = self.sortStatement
         return .init { lattice in
-            Self(lattice, whereStatement: whereStatement, sortStatement: sortComparator)
+            Self(lattice, whereStatement: whereStatement, sortStatement: sortComparator, scopeKey: scopeKey)
         }
     }
 }
@@ -151,22 +153,24 @@ extension _VirtualResultsCompat {
         // iOS 15 compat: the model-type list is carried as stored data (it no
         // longer rides in the generic signature the way the pack version's does).
         let modelTypes = self.modelTypes
+        let scopeKey = self.scopeKey
         let whereStatement = self.whereStatement
         let sortComparator: (any SortComparator)? = self.sortStatement
         return .init { lattice in
-            Self(lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortComparator)
+            Self(lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortComparator, scopeKey: scopeKey)
         }
     }
 }
 
 extension TableNearestResults {
     public var sendableReference: ResultsThreadSafeReference<TableNearestResults<T>> {
+        let scopeKey = self.scopeKey
         let whereStatement = self.whereStatement
         let sortStatement = self.sortStatement
         let boundsConstraint = self.boundsConstraint
         let proximity = self.proximity
         return .init { lattice in
-            TableNearestResults(lattice: lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, proximity: proximity)
+            TableNearestResults(lattice: lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, proximity: proximity, scopeKey: scopeKey)
         }
     }
 }
@@ -174,12 +178,13 @@ extension TableNearestResults {
 @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
 extension _VirtualNearestResults {
     public var sendableReference: ResultsThreadSafeReference<_VirtualNearestResults<repeat each M, T>> {
+        let scopeKey = self.scopeKey
         let whereStatement = self.whereStatement
         let sortStatement = self.sortStatement
         let boundsConstraint = self.boundsConstraint
         let proximity = self.proximity
         return .init { lattice in
-            Self(lattice: lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, proximity: proximity)
+            Self(lattice: lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, proximity: proximity, scopeKey: scopeKey)
         }
     }
 }
@@ -188,12 +193,13 @@ extension _VirtualNearestResultsCompat {
     public var sendableReference: ResultsThreadSafeReference<_VirtualNearestResultsCompat<T>> {
         // iOS 15 compat: carries the model-type list as stored data.
         let modelTypes = self.modelTypes
+        let scopeKey = self.scopeKey
         let whereStatement = self.whereStatement
         let sortStatement = self.sortStatement
         let boundsConstraint = self.boundsConstraint
         let proximity = self.proximity
         return .init { lattice in
-            Self(lattice: lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, proximity: proximity)
+            Self(lattice: lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, proximity: proximity, scopeKey: scopeKey)
         }
     }
 }

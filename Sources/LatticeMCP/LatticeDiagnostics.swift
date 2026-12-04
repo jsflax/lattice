@@ -157,6 +157,12 @@ public actor LatticeDiagnostics {
         }
     }
 
+    private struct LocalHistoryInfo {
+        let mode: String
+        let headerRingMaxRows: Int64?
+        let valuesRetained: Bool
+    }
+
     private struct Page {
         let events: [[String: Any]]
         let cursor: Cursor
@@ -165,11 +171,13 @@ public actor LatticeDiagnostics {
         let maximum: Int64?
         let scanningLimited: Bool
         let auditingDisabled: Bool?
+        let historyInfo: LocalHistoryInfo
         func json(nextCursor: String) -> [String: Any] {
                 ["events": events, "nextCursor": nextCursor, "hasMore": hasMore,
                  "coverage": "retained_history_only", "continuity": cursor.continuity,
                  "auditBounds": ["minimum": minimum as Any? ?? NSNull(), "maximum": maximum as Any? ?? NSNull()],
-                 "scanLimited": scanningLimited, "auditingDisabled": auditingDisabled as Any? ?? NSNull()]
+                 "scanLimited": scanningLimited, "auditingDisabled": auditingDisabled as Any? ?? NSNull(),
+                 "localHistoryMode": historyInfo.mode, "valuesRetained": historyInfo.valuesRetained]
         }
     }
 
@@ -177,9 +185,11 @@ public actor LatticeDiagnostics {
         try withDatabase { db, _ in
             let columns = try db.columns("AuditLog")
             let supported = Self.requiredColumns.isSubset(of: columns)
+            let historyInfo = try localHistoryInfo(db)
             let bounds = supported && readPolicy == nil ? try auditBounds(db, models: nil) : (nil, nil, 0)
             let unsynchronized: Int64? = supported && readPolicy == nil && columns.contains("isSynchronized")
                 ? try auditUnsynchronizedCount(db, models: allowedModels) : nil
+            let syncV2 = try syncV2Status(db)
             let mode = try db.rows("PRAGMA journal_mode").first?.values.first as? String ?? "unknown"
             let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
             let walAttributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path + "-wal")
@@ -189,10 +199,14 @@ public actor LatticeDiagnostics {
                               "minimum": bounds.0 as Any? ?? NSNull(), "maximum": bounds.1 as Any? ?? NSNull(),
                               "coverage": "retained_history_only", "auditingDisabled": try auditingDisabled(db) as Any? ?? NSNull(),
                               "countsAvailable": readPolicy == nil,
+                              "localHistoryMode": historyInfo.mode,
+                              "valuesRetained": historyInfo.valuesRetained,
+                              "headerRingMaxRows": historyInfo.headerRingMaxRows as Any? ?? NSNull(),
                               "unsynchronizedRetainedCount": unsynchronized as Any? ?? NSNull(),
                               "unsynchronizedCountMeaning": "Retained audit rows marked isSynchronized=0 in this file; not a per-channel delivery or acknowledgement count."],
                     "sync": ["connection": "unknown", "pendingUpload": NSNull(), "lastError": NSNull(),
-                             "detail": "A read-only file inspection does not establish live transport or peer state."]]
+                             "detail": "A read-only file inspection does not establish live transport or peer state."],
+                    "syncV2": syncV2]
         }
     }
 
@@ -391,6 +405,7 @@ public actor LatticeDiagnostics {
             guard Self.requiredColumns.isSubset(of: auditColumns) else {
                 throw Failure("unsupported_audit_schema", "This database has no compatible Lattice AuditLog.")
             }
+            let historyInfo = try localHistoryInfo(db)
             let bounds = try auditBounds(db, models: nil)
             let maximum = bounds.1 ?? 0
             if let cursor {
@@ -459,10 +474,15 @@ public actor LatticeDiagnostics {
                         event["fieldNamesUnavailable"] = true
                     }
                     if options.includeValues {
-                        let valueBytes = row["fieldsBytes"] as? Int64 ?? 0
-                        if valueBytes <= 8_192, let fields = row["fields"] as? String,
-                           let value = try? JSONSerialization.jsonObject(with: Data(fields.utf8)) { event["values"] = value }
-                        else { event["valuesUnavailable"] = true; event["valuesBytes"] = valueBytes }
+                        if !historyInfo.valuesRetained && readPolicy == nil {
+                            event["valuesUnavailable"] = true
+                            event["valuesUnavailableReason"] = historyInfo.mode
+                        } else {
+                            let valueBytes = row["fieldsBytes"] as? Int64 ?? 0
+                            if valueBytes <= 8_192, let fields = row["fields"] as? String,
+                               let value = try? JSONSerialization.jsonObject(with: Data(fields.utf8)) { event["values"] = value }
+                            else { event["valuesUnavailable"] = true; event["valuesBytes"] = valueBytes }
+                        }
                     }
                     if let permitted = readPolicy?.permittedFields[model] {
                         // Numeric IDs are global sequence positions; gaps would
@@ -513,8 +533,136 @@ public actor LatticeDiagnostics {
                               upper: hasMore ? upper : nil, continuity: continuity)
             return Page(events: events, cursor: next, hasMore: hasMore,
                         minimum: readPolicy == nil ? bounds.0 : nil, maximum: readPolicy == nil ? bounds.1 : nil,
-                        scanningLimited: scanned == Self.maxScan && hasMore, auditingDisabled: try auditingDisabled(db))
+                        scanningLimited: scanned == Self.maxScan && hasMore, auditingDisabled: try auditingDisabled(db),
+                        historyInfo: historyInfo)
         }
+    }
+
+    private func localHistoryInfo(_ db: Database) throws -> LocalHistoryInfo {
+        // 1. Check the Epoch 10 bounded header ring pruning trigger on AuditLog.
+        if let triggerSQL = try db.rows(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = '_lattice_audit_header_ring_prune'"
+        ).first?["sql"] as? String {
+            let maxRows = Self.parseRingMaxRows(fromTriggerSQL: triggerSQL)
+            return LocalHistoryInfo(mode: "bounded_header_ring", headerRingMaxRows: maxRows, valuesRetained: false)
+        }
+
+        // 2. Check Epoch 10 trigger flags markers in `_lattice_meta`.
+        if try !db.columns("_lattice_meta").isEmpty {
+            let flags = try db.rows("SELECT value FROM _lattice_meta WHERE key LIKE 'trigger_flags:%' LIMIT 64")
+                .compactMap { $0["value"] as? String }
+            for flag in flags {
+                if flag.hasPrefix("mode:ring:") {
+                    let rest = flag.dropFirst("mode:ring:".count)
+                    let digits = rest.prefix(while: { $0.isNumber })
+                    let maxRows = Int64(digits)
+                    return LocalHistoryInfo(mode: "bounded_header_ring", headerRingMaxRows: maxRows, valuesRetained: false)
+                }
+                if flag.hasPrefix("mode:none;") {
+                    return LocalHistoryInfo(mode: "none", headerRingMaxRows: nil, valuesRetained: false)
+                }
+            }
+        }
+
+        // 3. Fallback: inspect installed AuditLog triggers.
+        let hasAuditTrigger = try !db.rows(
+            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND (name LIKE 'Audit%Insert' OR name LIKE 'AuditLog_Update_%' OR name LIKE 'Audit%Delete') LIMIT 1"
+        ).isEmpty
+        if hasAuditTrigger {
+            return LocalHistoryInfo(mode: "full_audit_log", headerRingMaxRows: nil, valuesRetained: true)
+        }
+
+        // No triggers installed; if Epoch 10 `_lattice_scopes` exists, local history is disabled.
+        let hasScopes = try !db.columns("_lattice_scopes").isEmpty
+        return LocalHistoryInfo(mode: hasScopes ? "none" : "unknown", headerRingMaxRows: nil, valuesRetained: false)
+    }
+
+    private static func parseRingMaxRows(fromTriggerSQL sql: String) -> Int64? {
+        guard let markerRange = sql.range(of: "WHEN NEW.id > ") else { return nil }
+        let suffix = sql[markerRange.upperBound...]
+        let digits = suffix.prefix(while: { $0.isNumber })
+        return Int64(digits)
+    }
+
+    private static func scopeStateName(_ raw: Int64) -> String {
+        switch raw {
+        case 0: return "unsubscribed"
+        case 1: return "subscribing"
+        case 2: return "active"
+        case 3: return "bootstrapping"
+        case 4: return "denied"
+        default: return "unknown"
+        }
+    }
+
+    private func syncV2Status(_ db: Database) throws -> [String: Any] {
+        let scopeCols = try db.columns("_lattice_scopes")
+        let hasScopes = Set(["scope_key", "watermark_seq", "state", "last_accessed_at", "pinned"]).isSubset(of: scopeCols)
+        let outboxCols = try db.columns("_lattice_sync_outbox_v2")
+        let hasOutbox = Set(["tx_id", "scope_key", "in_flight"]).isSubset(of: outboxCols)
+        let hasHlcMeta = try !db.columns("_lattice_hlc_meta").isEmpty
+        let supported = hasScopes || hasOutbox || hasHlcMeta
+
+        // Scoped readers never receive global scope lists, scope keys, or outbox counts.
+        guard readPolicy == nil else {
+            return [
+                "supported": supported,
+                "countsAvailable": false,
+                "scopeCount": NSNull(),
+                "scopes": NSNull(),
+                "outboxPendingCount": NSNull(),
+                "outboxInFlightCount": NSNull()
+            ]
+        }
+
+        var scopeCount: Int64?
+        var scopes: [[String: Any]] = []
+        var scopesTruncated = false
+        if hasScopes {
+            scopeCount = try db.rows("SELECT COUNT(*) AS count FROM _lattice_scopes").first?["count"] as? Int64 ?? 0
+            let rows = try db.rows(
+                "SELECT scope_key, watermark_seq, state, last_accessed_at, pinned FROM _lattice_scopes ORDER BY scope_key ASC LIMIT 65"
+            )
+            var bytes = 0
+            for row in rows.prefix(64) {
+                guard let key = row["scope_key"] as? String else { continue }
+                let rawLastAccessed: Double = (row["last_accessed_at"] as? Double)
+                    ?? (row["last_accessed_at"] as? Int64).map(Double.init)
+                    ?? 0.0
+                let entry: [String: Any] = [
+                    "scopeKey": key,
+                    "watermarkSeq": row["watermark_seq"] as? Int64 ?? 0,
+                    "state": Self.scopeStateName(row["state"] as? Int64 ?? -1),
+                    "lastAccessedAt": rawLastAccessed.isFinite ? rawLastAccessed : 0.0,
+                    "pinned": (row["pinned"] as? Int64 ?? 0) != 0
+                ]
+                let entryBytes = (try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]).count) ?? 128
+                if bytes + entryBytes > 16_384 {
+                    scopesTruncated = true
+                    break
+                }
+                scopes.append(entry)
+                bytes += entryBytes
+            }
+            if rows.count > 64 { scopesTruncated = true }
+        }
+
+        var outboxPending: Int64?
+        var outboxInFlight: Int64?
+        if hasOutbox {
+            outboxPending = try db.rows("SELECT COUNT(*) AS count FROM _lattice_sync_outbox_v2").first?["count"] as? Int64 ?? 0
+            outboxInFlight = try db.rows("SELECT COUNT(*) AS count FROM _lattice_sync_outbox_v2 WHERE in_flight != 0").first?["count"] as? Int64 ?? 0
+        }
+
+        return [
+            "supported": supported,
+            "countsAvailable": true,
+            "scopeCount": scopeCount as Any? ?? NSNull(),
+            "scopes": scopes,
+            "scopesTruncated": scopesTruncated,
+            "outboxPendingCount": outboxPending as Any? ?? NSNull(),
+            "outboxInFlightCount": outboxInFlight as Any? ?? NSNull()
+        ]
     }
 
     private func auditBounds(_ db: Database, models: Set<String>?) throws -> (Int64?, Int64?, Int64) {

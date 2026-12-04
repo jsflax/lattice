@@ -132,15 +132,46 @@ public struct Lattice {
         private func withState<T>(_ body: () -> T) -> T {
             stateLock.lock(); defer { stateLock.unlock() }; return body()
         }
-        private func withCurrent(_ candidate: URLSession, _ body: () -> Void) {
-            withState { if acceptsCallbacks && session === candidate { body() } }
-        }
         // Recreated per connect attempt — see performConnect.
         private var session: URLSession
         private let delegateHandler: WebSocketDelegateHandler
 
-        // Pointers to trigger C++ callbacks - set after generic_websocket_client is created
+        // Pointers to trigger C++ callbacks - set after generic_websocket_client is created.
+        // Guarded by callbackCond so C++ triggers NEVER execute while holding stateLock
+        // (eliminating AB-BA deadlocks with synchronizer_v2::mutex_ -> transport->send -> stateLock),
+        // while destroy_callback drains any in-flight triggers on other threads before returning.
+        private let callbackCond = NSCondition()
         private var cxxClientPtr: UnsafeMutableRawPointer?
+        private var destroying = false
+        private var activeTriggersByThread: [ObjectIdentifier: Int] = [:]
+
+        private func withCxxClient(_ body: (UnsafeMutablePointer<lattice.generic_sync_transport>) -> Void) {
+            let threadKey = ObjectIdentifier(Thread.current)
+            callbackCond.lock()
+            guard !destroying, let ptr = cxxClientPtr else {
+                callbackCond.unlock()
+                return
+            }
+            activeTriggersByThread[threadKey, default: 0] += 1
+            callbackCond.unlock()
+
+            defer {
+                callbackCond.lock()
+                if let count = activeTriggersByThread[threadKey] {
+                    if count <= 1 {
+                        activeTriggersByThread.removeValue(forKey: threadKey)
+                    } else {
+                        activeTriggersByThread[threadKey] = count - 1
+                    }
+                }
+                if destroying {
+                    callbackCond.broadcast()
+                }
+                callbackCond.unlock()
+            }
+
+            body(ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self))
+        }
 
         final class WebSocketDelegateHandler: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
             weak var client: WebsocketClient?
@@ -186,21 +217,19 @@ public struct Lattice {
 
             func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
                             didOpenWithProtocol protocol: String?) {
-                client?.withCurrent(session) { client?.handleOpen() }
+                client?.handleOpen(for: session)
             }
 
             func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
                             didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-                client?.withCurrent(session) {
-                    let text = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    client?.handleClose(code: Int(closeCode.rawValue), reason: text)
-                }
+                let text = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                client?.handleClose(for: session, code: Int(closeCode.rawValue), reason: text)
             }
 
             func urlSession(_ session: URLSession, task: URLSessionTask,
                             didCompleteWithError error: (any Swift.Error)?) {
-                client?.withCurrent(session) {
-                    if let error { client?.handleError(error.localizedDescription) }
+                if let error {
+                    client?.handleError(for: session, error.localizedDescription)
                 }
             }
         }
@@ -267,10 +296,15 @@ public struct Lattice {
             cxxPtr.pointee.set_destroy_callback { ptr in
                 guard let ptr else { return }
                 let client = Unmanaged<WebsocketClient>.fromOpaque(ptr).takeRetainedValue()
-                client.withState {
-                    client.performDisconnect()
-                    client.cxxClientPtr = nil
+                client.performDisconnect()
+                let selfThread = ObjectIdentifier(Thread.current)
+                client.callbackCond.lock()
+                client.destroying = true
+                while client.activeTriggersByThread.contains(where: { $0.key != selfThread && $0.value > 0 }) {
+                    client.callbackCond.wait()
                 }
+                client.cxxClientPtr = nil
+                client.callbackCond.unlock()
             }
 
             // Return as websocket_client* for unique_ptr
@@ -278,11 +312,11 @@ public struct Lattice {
         }
 
         private func performConnect(url urlString: String, headers: lattice.HeadersMap) {
-            stateLock.lock(); defer { stateLock.unlock() }
             guard let url = URL(string: urlString) else {
                 triggerError("Invalid URL: \(urlString)")
                 return
             }
+            stateLock.lock(); defer { stateLock.unlock() }
 
             // Fresh ephemeral session per attempt. URLSession caches auth
             // state per protection space: after ONE 401 response (e.g. the
@@ -323,12 +357,15 @@ public struct Lattice {
         }
 
         private func performSend(_ message: lattice.transport_message) {
-            stateLock.lock(); defer { stateLock.unlock() }
-            guard acceptsCallbacks, let task = webSocketTask else { return }
-            let sendingSession = session
-            task.send(Self.webSocketMessage(message)) { [weak self] error in
-                self?.withCurrent(sendingSession) {
-                    if let error { self?.handleError(error.localizedDescription) }
+            let wsMessage = Self.webSocketMessage(message)
+            let snapshot: (task: URLSessionWebSocketTask, session: URLSession)? = withState {
+                guard acceptsCallbacks, let task = webSocketTask else { return nil }
+                return (task, session)
+            }
+            guard let snapshot else { return }
+            snapshot.task.send(wsMessage) { [weak self] error in
+                if let error {
+                    self?.handleError(for: snapshot.session, error.localizedDescription)
                 }
             }
         }
@@ -353,71 +390,91 @@ public struct Lattice {
             let receivingSession = session
             webSocketTask?.receive { [weak self] result in
                 guard let self else { return }
-                self.withCurrent(receivingSession) {
-                    switch result {
-                    case .success(let message):
-                        var cxxMessage = lattice.transport_message()
-                        switch message {
-                        case .string(let text):
-                            cxxMessage = lattice.transport_message.from_string(std.string(text))
-                        case .data(let data):
-                            var vec = lattice.ByteVector()
-                            for byte in data {
-                                vec.push_back(byte)
-                            }
-                            cxxMessage = lattice.transport_message.from_binary(vec)
-                        @unknown default:
-                            break
+                let isCurrent = self.withState { self.acceptsCallbacks && self.session === receivingSession }
+                guard isCurrent else { return }
+                switch result {
+                case .success(let message):
+                    var cxxMessage = lattice.transport_message()
+                    switch message {
+                    case .string(let text):
+                        cxxMessage = lattice.transport_message.from_string(std.string(text))
+                    case .data(let data):
+                        var vec = lattice.ByteVector()
+                        for byte in data {
+                            vec.push_back(byte)
                         }
-                        self.triggerMessage(cxxMessage)
-                        self.startReceiving()
-
-                    case .failure(let error):
-                        self.handleError(error.localizedDescription)
+                        cxxMessage = lattice.transport_message.from_binary(vec)
+                    @unknown default:
+                        break
                     }
+                    // Deliver OUTSIDE stateLock so C++ callbacks can re-acquire synchronizer mutexes
+                    // without colliding with concurrent send/disconnect -> stateLock.
+                    self.triggerMessage(cxxMessage)
+                    self.withState {
+                        if self.acceptsCallbacks && self.session === receivingSession {
+                            self.startReceiving()
+                        }
+                    }
+
+                case .failure(let error):
+                    self.handleError(for: receivingSession, error.localizedDescription)
                 }
             }
         }
 
-        private func handleOpen() {
-            currentState = .open
-            startReceiving()  // Also try receiving here
-            triggerOpen()
+        private func handleOpen(for candidate: URLSession) {
+            let opened = withState { () -> Bool in
+                guard acceptsCallbacks && session === candidate else { return false }
+                currentState = .open
+                startReceiving()
+                return true
+            }
+            if opened {
+                triggerOpen()
+            }
         }
 
-        private func handleClose(code: Int, reason: String) {
-            acceptsCallbacks = false
-            currentState = .closed
-            webSocketTask = nil
-            triggerClose(code: code, reason: reason)
+        private func handleClose(for candidate: URLSession, code: Int, reason: String) {
+            let closed = withState { () -> Bool in
+                guard acceptsCallbacks && session === candidate else { return false }
+                acceptsCallbacks = false
+                currentState = .closed
+                webSocketTask = nil
+                return true
+            }
+            if closed {
+                triggerClose(code: code, reason: reason)
+            }
         }
 
-        private func handleError(_ error: String) {
-            acceptsCallbacks = false
-            currentState = .closed
-            triggerError(error)
+        private func handleError(for candidate: URLSession, _ error: String) {
+            let failed = withState { () -> Bool in
+                guard acceptsCallbacks && session === candidate else { return false }
+                acceptsCallbacks = false
+                currentState = .closed
+                return true
+            }
+            if failed {
+                triggerError(error)
+            }
         }
 
         // MARK: - C++ trigger methods
 
         private func triggerOpen() {
-            guard let ptr = cxxClientPtr else { return }
-            ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self).pointee.trigger_on_open()
+            withCxxClient { $0.pointee.trigger_on_open() }
         }
 
         private func triggerMessage(_ message: lattice.transport_message) {
-            guard let ptr = cxxClientPtr else { return }
-            ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self).pointee.trigger_on_message(message)
+            withCxxClient { $0.pointee.trigger_on_message(message) }
         }
 
         private func triggerError(_ error: String) {
-            guard let ptr = cxxClientPtr else { return }
-            ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self).pointee.trigger_on_error(std.string(error))
+            withCxxClient { $0.pointee.trigger_on_error(std.string(error)) }
         }
 
         private func triggerClose(code: Int, reason: String) {
-            guard let ptr = cxxClientPtr else { return }
-            ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self).pointee.trigger_on_close(Int32(code), std.string(reason))
+            withCxxClient { $0.pointee.trigger_on_close(Int32(code), std.string(reason)) }
         }
 
         deinit { session.invalidateAndCancel() }
@@ -799,6 +856,31 @@ public struct Lattice {
         /// synchronizers still need regardless of this value.
         public var auditRetention: TimeInterval?
 
+        /// Controls local `AuditLog` persistence and trigger generation (Lattice 4.0).
+        ///
+        /// Defaults to ``LocalHistoryMode/boundedHeaderRing(maxRows:)`` (8,192 rows)
+        /// on native stores, eliminating unbounded `changedFields` JSON bloat while
+        /// preserving cross-process observer notifications and `changeHeaders`.
+        ///
+        /// Legacy Sync v1 configurations (`wssEndpoint != nil` or non-empty `ipcTargets`)
+        /// automatically promote an uncustomized default to ``LocalHistoryMode/fullAuditLog``
+        /// so Sync v1 uploads retain full `changedFields` payloads unless you explicitly
+        /// set `localHistory`.
+        public var localHistory: LocalHistoryMode = .boundedHeaderRing() {
+            didSet { localHistoryWasCustomized = true }
+        }
+
+        /// Whether `localHistory` was explicitly chosen by the caller (at init or post-init).
+        public private(set) var localHistoryWasCustomized = false
+
+        /// Effective local history mode forwarded to LatticeCore after legacy Sync v1 auto-promotion.
+        internal var effectiveLocalHistory: LocalHistoryMode {
+            if !localHistoryWasCustomized && (wssEndpoint != nil || !(ipcTargets?.isEmpty ?? true)) {
+                return .fullAuditLog
+            }
+            return localHistory
+        }
+
         /// Live-results tuning knobs (item A §1.7): shape/page cache bounds
         /// active from Commit 1; belt/TTL/keeper knobs consumed by later
         /// commits (see `ResultsTuning`).
@@ -823,6 +905,8 @@ public struct Lattice {
             lhs.ipcTargets == rhs.ipcTargets &&
             lhs.busyTimeoutMs == rhs.busyTimeoutMs &&
             lhs.syncTuning == rhs.syncTuning &&
+            lhs.localHistory == rhs.localHistory &&
+            lhs.localHistoryWasCustomized == rhs.localHistoryWasCustomized &&
             lhs.resultsTuning == rhs.resultsTuning
         }
 
@@ -844,6 +928,8 @@ public struct Lattice {
             hasher.combine(ipcTargets)
             hasher.combine(busyTimeoutMs)
             hasher.combine(syncTuning)
+            hasher.combine(localHistory)
+            hasher.combine(localHistoryWasCustomized)
             hasher.combine(resultsTuning)
         }
 
@@ -893,6 +979,44 @@ public struct Lattice {
             self.busyTimeoutMs = busyTimeoutMs
             self.busyTimeoutMsWasCustomized = (busyTimeoutMs != Configuration.defaultBusyTimeoutMs)
             self.syncTuning = syncTuning
+            self.localHistory = .boundedHeaderRing()
+            self.localHistoryWasCustomized = false
+        }
+
+        /// Creates a store configuration with an explicit ``LocalHistoryMode``.
+        ///
+        /// Using a non-optional `localHistory` parameter guarantees `.none`
+        /// always resolves to ``LocalHistoryMode/none`` rather than `Optional.none`.
+        public init(storage: Storage? = nil, fileURL: URL? = nil,
+                    authorizationToken: String? = nil, wssEndpoint: URL? = nil,
+                    wssSyncIdentity: URL? = nil,
+                    isReadOnly: Bool = false, migration: [Int: Migration]? = nil,
+                    syncFilter: SyncFilter? = nil,
+                    busyTimeoutMs: Int = Configuration.defaultBusyTimeoutMs,
+                    syncTuning: SyncTuning? = nil,
+                    syncStartup: SyncStartup = .automatic,
+                    backgroundSync: BackgroundSync? = nil,
+                    requiredExistingSchemaVersion: Int? = nil,
+                    allowsFileCreation: Bool = true,
+                    localHistory: LocalHistoryMode) {
+            self.init(
+                storage: storage,
+                fileURL: fileURL,
+                authorizationToken: authorizationToken,
+                wssEndpoint: wssEndpoint,
+                wssSyncIdentity: wssSyncIdentity,
+                isReadOnly: isReadOnly,
+                migration: migration,
+                syncFilter: syncFilter,
+                busyTimeoutMs: busyTimeoutMs,
+                syncTuning: syncTuning,
+                syncStartup: syncStartup,
+                backgroundSync: backgroundSync,
+                requiredExistingSchemaVersion: requiredExistingSchemaVersion,
+                allowsFileCreation: allowsFileCreation
+            )
+            self.localHistory = localHistory
+            self.localHistoryWasCustomized = true
         }
 
         internal func cxxConfiguration(isolation: isolated (any Actor)? = #isolation) -> lattice.swift_configuration {
@@ -915,6 +1039,8 @@ public struct Lattice {
             if let auditRetention, auditRetention > 0 {
                 config.audit_retention_seconds = Int64(auditRetention.rounded(.up))
             }
+            let effectiveHistory = self.effectiveLocalHistory
+            config.set_local_history_mode(effectiveHistory.cxxModeCode, effectiveHistory.cxxMaxRows)
             // A read-only handle can never advance an upload floor: its slot
             // (if it dials anything) is an observer's by construction.
             config.sync_is_observer = isReadOnly || (syncTuning?.registersAsObserver ?? false)
@@ -1884,7 +2010,7 @@ public struct Lattice {
     /// the hook for local writes, which is harmless (minting is per access,
     /// not per bump) and keeps RYW exact even where a storage's hook
     /// delivery is conditional.
-    private func _noteWrite(tables: [String]?) {
+    internal func _noteWrite(tables: [String]?) {
         GenerationCoordinatorRegistry.noteWrite(path: backend.path, tables: tables)
     }
 
@@ -2559,19 +2685,29 @@ public struct Lattice {
     public final class TableObservationToken: Cancellable, @unchecked Sendable {
         private let backend: any LatticeBackend
         private let tableName: String
+        private let scopeKey: String?
         private let observerId: UInt64
-        private var isCancelled = false
+        private let cancelled = UnfairLock<Bool>(initialState: false)
 
-        init(backend: any LatticeBackend, tableName: String, observerId: UInt64) {
+        init(backend: any LatticeBackend, tableName: String, observerId: UInt64, scopeKey: String? = nil) {
             self.backend = backend
             self.tableName = tableName
+            self.scopeKey = scopeKey
             self.observerId = observerId
         }
 
         public func cancel() {
-            guard !isCancelled else { return }
-            isCancelled = true
-            backend.removeTableObserver(table: tableName, observerId: observerId)
+            let shouldRemove = cancelled.withLock { state -> Bool in
+                guard !state else { return false }
+                state = true
+                return true
+            }
+            guard shouldRemove else { return }
+            if let scopeKey, let scopedBackend = backend as? any ScopedStorageBackend {
+                scopedBackend.removeScopedTableObserver(observerId: observerId)
+            } else {
+                backend.removeTableObserver(table: tableName, observerId: observerId)
+            }
         }
 
         deinit {
@@ -2966,12 +3102,21 @@ public struct Lattice {
     
     /// Exactly-once, per-batch commit-ordered delivery — see the
     /// delivery-ordering contract on `observe(_:)` ([AuditLog] overload).
-    func observe<T: Model>(_ modelType: T.Type, where: Query<Bool>? = nil,
+    func observe<T: Model>(_ modelType: T.Type, where: Query<Bool>?,
                            block: @escaping (CollectionChange) -> ()) -> AnyCancellable {
         _observeCollection(modelType, where: `where`, diagnostic: nil, block: block)
     }
 
-    func _observeCollection<T: Model>(_ modelType: T.Type, where: Query<Bool>? = nil,
+    internal func _observeScoped<T: Model>(_ modelType: T.Type,
+                                           scopeKey: String,
+                                           where: Query<Bool>? = nil,
+                                           block: @escaping (CollectionChange) -> ()) -> AnyCancellable {
+        _observeCollection(modelType, scopeKey: scopeKey, where: `where`, diagnostic: nil, block: block)
+    }
+
+    func _observeCollection<T: Model>(_ modelType: T.Type,
+                                     scopeKey: String? = nil,
+                                     where: Query<Bool>? = nil,
                                      diagnostic: PayloadObserverDiagnostic?,
                                      block: @escaping (CollectionChange) -> ()) -> AnyCancellable {
         let backend = self.backend
@@ -2986,8 +3131,9 @@ public struct Lattice {
         // Filtered batches resolve SQL state on the worker. Unfiltered batches
         // need only event metadata, while retaining the reference's deletion guard.
         let ref = self.sendableReference
+        let usesCoreScopedObserver = (scopeKey != nil) && (backend is any ScopedStorageBackend)
 
-        let observerId = backend.addTableObserver(table: T.entityName) { changes in
+        let onBatch: @Sendable ([TableChangeEvent]) -> Void = { changes in
             let diagnosticBatch = diagnostic?.begin(changes)
             diagnosticBatch?.record("enqueue_boundary")
             // Walk the batch and dispatch one CollectionChange per row,
@@ -3013,7 +3159,8 @@ public struct Lattice {
                 var queryLattice: Lattice?
                 defer { withExtendedLifetime(queryLattice) {} }
                 var decisions: [CollectionChange] = []
-                if `where` == nil {
+                let needsMembershipFilter = (`where` != nil) || (scopeKey != nil && !usesCoreScopedObserver)
+                if !needsMembershipFilter {
                     // Preserve the dequeue-time deletion guard without opening
                     // a query handle solely to forward already-copied events.
                     guard !ref._backingFileIsMissing else {
@@ -3058,10 +3205,17 @@ public struct Lattice {
                     // LatticeQuery debounces and re-fetches at most once per
                     // frame.
                     func rowMatchesNow(_ rowId: Int64) -> Bool {
-                        guard let `where` else { return true }
-                        return TableResults<T>(resolvedLattice)
-                            .where({ _ in `where` && Query<Bool>.primaryKeyEquals(rowId) })
-                            .first != nil
+                        if let `where` {
+                            return TableResults<T>(resolvedLattice, scopeKey: scopeKey)
+                                .where({ _ in `where` && Query<Bool>.primaryKeyEquals(rowId) })
+                                .first != nil
+                        }
+                        if let scopeKey {
+                            return TableResults<T>(resolvedLattice, scopeKey: scopeKey)
+                                .where({ _ in Query<Bool>.primaryKeyEquals(rowId) })
+                                .first != nil
+                        }
+                        return true
                     }
                     // Decision SQL runs synchronously here on the worker's 8MB
                     // stack; delivery happens per decision below.
@@ -3076,19 +3230,25 @@ public struct Lattice {
                                 decisions.append(.insert(rowId))
                             }
                         case "DELETE":
-                            // Pre-delete membership IS knowable when auditing is
+                            // Pre-delete membership IS knowable when full auditing is
                             // on: the audit DELETE row carries the OLD values.
-                            // Without an audit row (auditing disabled), fire
-                            // conservatively — prior state is unknowable.
+                            // Under `.boundedHeaderRing` (changedFields = '{}') or
+                            // `.none` (no audit rows), prior column values are
+                            // unavailable, so fire conservatively.
                             if let `where` {
-                                let convertedQuery = `where`.convertKeyPathsToEmbedded(rootPath: "changedFields", isAnyProperty: false)
-                                let wasMember = TableResults<AuditLog>(resolvedLattice).where({
-                                    $0.rowId == rowId && convertedQuery && $0.operation == .delete
-                                }).first != nil
-                                let anyAuditForRow = TableResults<AuditLog>(resolvedLattice).where({
-                                    $0.rowId == rowId && $0.operation == .delete
-                                }).first != nil
-                                if wasMember || !anyAuditForRow {
+                                if resolvedLattice.configuration.effectiveLocalHistory == .fullAuditLog {
+                                    let convertedQuery = `where`.convertKeyPathsToEmbedded(rootPath: "changedFields", isAnyProperty: false)
+                                    let wasMember = TableResults<AuditLog>(resolvedLattice).where({
+                                        $0.rowId == rowId && convertedQuery && $0.operation == .delete
+                                    }).first != nil
+                                    let deleteAudit = TableResults<AuditLog>(resolvedLattice).where({
+                                        $0.rowId == rowId && $0.operation == .delete
+                                    }).first
+                                    let hasPayload = deleteAudit.map { !$0.changedFields.isEmpty } ?? false
+                                    if wasMember || !hasPayload {
+                                        decisions.append(.delete(rowId))
+                                    }
+                                } else {
                                     decisions.append(.delete(rowId))
                                 }
                             } else {
@@ -3128,7 +3288,14 @@ public struct Lattice {
             }
         }
 
-        let token = TableObservationToken(backend: backend, tableName: T.entityName, observerId: observerId)
+        let observerId: UInt64
+        if let scopeKey, let scopedBackend = backend as? any ScopedStorageBackend {
+            observerId = scopedBackend.addScopedTableObserver(scopeKey: scopeKey, table: T.entityName, onBatch)
+        } else {
+            observerId = backend.addTableObserver(table: T.entityName, onBatch)
+        }
+
+        let token = TableObservationToken(backend: backend, tableName: T.entityName, observerId: observerId, scopeKey: scopeKey)
 
         return AnyCancellable {
             diagnostic?.record("cancel_requested")
@@ -3479,18 +3646,22 @@ typealias LatticeCxx = lattice
 protocol _Schema {
     var modelTypeList: [any Model.Type] { get }
     func merge(typeErased: _Schema) -> _Schema
-    func _generateVirtualResults<T>(_ type: T.Type, on lattice: Lattice) -> any VirtualResults<T>
+    func _generateVirtualResults<T>(_ type: T.Type, on lattice: Lattice, scopeKey: String?) -> any VirtualResults<T>
 }
 
 extension _Schema {
-    fileprivate func _generateVirtualResults<T>(matching modelTypes: [any Model.Type], _ type: T.Type, on lattice: Lattice) -> any VirtualResults<T> {
+    func _generateVirtualResults<T>(_ type: T.Type, on lattice: Lattice) -> any VirtualResults<T> {
+        _generateVirtualResults(type, on: lattice, scopeKey: nil)
+    }
+
+    fileprivate func _generateVirtualResults<T>(matching modelTypes: [any Model.Type], _ type: T.Type, on lattice: Lattice, scopeKey: String?) -> any VirtualResults<T> {
         var matchingTypes: [any Model.Type] = []
         for modelType in modelTypes {
             if modelType.init(isolation: #isolation) is T {
                 matchingTypes.append(modelType)
             }
         }
-        return _buildVirtualResults(from: matchingTypes, proto: type, lattice: lattice)
+        return _buildVirtualResults(from: matchingTypes, proto: type, lattice: lattice, scopeKey: scopeKey)
     }
 }
 
@@ -3503,8 +3674,8 @@ struct SchemaCompat: _Schema {
     func merge(typeErased: any _Schema) -> any _Schema {
         SchemaCompat(modelTypes: modelTypes + typeErased.modelTypeList)
     }
-    func _generateVirtualResults<T>(_ type: T.Type, on lattice: Lattice) -> any VirtualResults<T> {
-        _generateVirtualResults(matching: modelTypes, type, on: lattice)
+    func _generateVirtualResults<T>(_ type: T.Type, on lattice: Lattice, scopeKey: String?) -> any VirtualResults<T> {
+        _generateVirtualResults(matching: modelTypes, type, on: lattice, scopeKey: scopeKey)
     }
 }
 
@@ -3513,9 +3684,9 @@ struct SchemaCompat: _Schema {
 // Uses existential opening on `any Model.Type` instead of pack element archetypes.
 @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
 private func _makeInitialVirtualResults<M: Model, T>(
-    _ modelType: M.Type, proto: T.Type, lattice: Lattice
+    _ modelType: M.Type, proto: T.Type, lattice: Lattice, scopeKey: String?
 ) -> any VirtualResults<T> {
-    _VirtualResults<M, T>(types: modelType, proto: proto, lattice: lattice)
+    _VirtualResults<M, T>(types: modelType, proto: proto, lattice: lattice, scopeKey: scopeKey)
 }
 
 extension Lattice {
@@ -3528,19 +3699,19 @@ extension Lattice {
 }
 
 private func _buildVirtualResults<T>(
-    from types: [any Model.Type], proto: T.Type, lattice: Lattice
+    from types: [any Model.Type], proto: T.Type, lattice: Lattice, scopeKey: String? = nil
 ) -> any VirtualResults<T> {
     guard let first = types.first else { fatalError("No types conform to \(T.self)") }
     // iOS 17+: build the parameter-pack `_VirtualResults` (grown one type at a
     // time). iOS 15: build the array-backed `_VirtualResultsCompat` directly.
     if !Lattice._forceCompatPaths, #available(iOS 17, macOS 14, tvOS 17, watchOS 10, *) {
-        var result = _makeInitialVirtualResults(first, proto: proto, lattice: lattice)
+        var result = _makeInitialVirtualResults(first, proto: proto, lattice: lattice, scopeKey: scopeKey)
         for remaining in types.dropFirst() {
             result = result._addType(remaining)
         }
         return result
     } else {
-        return _VirtualResultsCompat<T>(modelTypes: types, proto: proto, lattice: lattice)
+        return _VirtualResultsCompat<T>(modelTypes: types, proto: proto, lattice: lattice, scopeKey: scopeKey)
     }
 }
 

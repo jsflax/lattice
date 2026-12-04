@@ -220,7 +220,7 @@ final class LatticeMCPProviderTests {
         let url = testTemporaryDirectory.appending(path: "mcphistory_\(UUID().uuidString).sqlite")
         defer { try? Lattice.delete(for: .init(fileURL: url)) }
         do {
-            let lattice = try Lattice(DynPerson.self, DynDog.self, configuration: .init(fileURL: url))
+            let lattice = try Lattice(DynPerson.self, DynDog.self, configuration: .init(fileURL: url, localHistory: .fullAuditLog))
             defer { lattice.close() }
             let person = DynPerson(); person.name = "Alice"; person.age = 34
             try lattice.add(person)

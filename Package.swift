@@ -74,7 +74,10 @@ let package = Package(
         // and enforces read-only aliases across attachment and reopen.
         // 3.1.1 shares Linux notification resources and retries inactive listeners
         // on a later same-path open instead of reusing an inactive listener.
-        .package(url: "https://github.com/jsflax/LatticeCore.git", from: "3.1.1"),
+        // 4.0.0 supplies Epoch 10 scoped storage, bounded AuditLog header ring,
+        // `ScopedLattice` / `evict_scope`, and binary `lattice.sync.v2` (`synchronizer_v2`).
+        // Local dev override pointing at the Wave 1 merged `LatticeCore 4.0.0` worktree.
+        .package(path: "../wt-syncv2-core-v4"),
         .package(url: "https://github.com/swiftlang/swift-syntax.git", from: "603.0.0"),
         .package(
           url: "https://github.com/apple/swift-collections.git",
@@ -95,7 +98,7 @@ let package = Package(
         // Implementation target only, not a library product. Diagnostic Swift
         // consumers opt into LatticeInternals SPI on the Lattice product.
         .target(name: "LatticeDebugBridge",
-                dependencies: [.product(name: "LatticeSwiftCppBridge", package: "LatticeCore")],
+                dependencies: [.product(name: "LatticeSwiftCppBridge", package: "wt-syncv2-core-v4")],
                 publicHeadersPath: "include",
                 cxxSettings: [.unsafeFlags(["-std=c++20"]),
                               .unsafeFlags(["-fno-implicit-module-maps"], .when(platforms: [.macOS, .iOS]))]),
@@ -118,8 +121,8 @@ let package = Package(
         .target(
             name: "Lattice",
             dependencies: ["LatticeMacros", "LatticeDebugBridge",
-                .product(name: "LatticeSwiftCppBridge", package: "LatticeCore"),
-                .product(name: "LatticeSwiftModule", package: "LatticeCore"),
+                .product(name: "LatticeSwiftCppBridge", package: "wt-syncv2-core-v4"),
+                .product(name: "LatticeSwiftModule", package: "wt-syncv2-core-v4"),
                 .product(name: "Collections", package: "swift-collections"),
                 .product(name: "WebSocketKit", package: "websocket-kit", condition: .when(platforms: [.linux])),
             ],

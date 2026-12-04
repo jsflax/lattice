@@ -304,6 +304,7 @@ public struct TableNearestResults<T: Model>: NearestResults {
     internal let proximity: ProximityType
     internal let groupByColumn: String?
     internal let distinctByColumn: String?
+    internal let scopeKey: String?
 
     init(lattice: Lattice,
          whereStatement: Query<Bool>? = nil,
@@ -311,7 +312,8 @@ public struct TableNearestResults<T: Model>: NearestResults {
          boundsConstraint: BoundsConstraint? = nil,
          proximity: ProximityType,
          groupByColumn: String? = nil,
-         distinctByColumn: String? = nil) {
+         distinctByColumn: String? = nil,
+         scopeKey: String? = nil) {
         self._lattice = lattice
         self.whereStatement = whereStatement
         self.sortStatement = sortStatement
@@ -319,6 +321,7 @@ public struct TableNearestResults<T: Model>: NearestResults {
         self.proximity = proximity
         self.groupByColumn = groupByColumn
         self.distinctByColumn = distinctByColumn
+        self.scopeKey = scopeKey
     }
 
     /// Tolerant-ladder rung (d) witness (item A §1.2): a zero-distance match
@@ -350,7 +353,8 @@ public struct TableNearestResults<T: Model>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: proximity,
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -368,7 +372,8 @@ public struct TableNearestResults<T: Model>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: proximity,
             groupByColumn: columnName,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -386,7 +391,8 @@ public struct TableNearestResults<T: Model>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: proximity,
             groupByColumn: groupByColumn,
-            distinctByColumn: columnName
+            distinctByColumn: columnName,
+            scopeKey: scopeKey
         )
     }
 
@@ -410,7 +416,7 @@ public struct TableNearestResults<T: Model>: NearestResults {
                      whereStatement: whereStatement,
                      sortStatement: .init(descriptor: .keyPath(t._lastKeyPathUsed!),
                                           order: order),
-                     boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                     boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func sortedBy(_ sortDescriptor: NearestSortDescriptor<Element>) -> Self {
@@ -418,20 +424,25 @@ public struct TableNearestResults<T: Model>: NearestResults {
         case .geoDistance(let sortOrder):
             return .init(lattice: self._lattice,
                          whereStatement: whereStatement,
-                         sortStatement: .init(descriptor: .geoDistance, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                         sortStatement: .init(descriptor: .geoDistance, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
         case .vectorDistance(let sortOrder):
             return .init(lattice: self._lattice,
                          whereStatement: whereStatement,
-                         sortStatement: .init(descriptor: .vectorDistance, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                         sortStatement: .init(descriptor: .vectorDistance, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
         case .textRank(let sortOrder):
             return .init(lattice: self._lattice,
                          whereStatement: whereStatement,
-                         sortStatement: .init(descriptor: .textRank, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                         sortStatement: .init(descriptor: .textRank, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
         }
     }
 
     public func observe(_ observer: @escaping (CollectionChange) -> Void) -> AnyCancellable {
-        _lattice.observe(T.self, where: self.whereStatement) { change in
+        if let scopeKey {
+            return _lattice._observeScoped(T.self, scopeKey: scopeKey, where: self.whereStatement) { change in
+                observer(change)
+            }
+        }
+        return _lattice.observe(T.self, where: self.whereStatement) { change in
             observer(change)
         }
     }
@@ -474,9 +485,10 @@ public struct TableNearestResults<T: Model>: NearestResults {
         let textLimit = c.flatTexts.map(\.limit).min() ?? Int.max
         let maxLimit = Swift.min(vectorLimit, Swift.min(geoLimit, textLimit))
 
+        let effectiveWhere = _ScopeSQL.conjoinLiteral(scopeKey: scopeKey, where: whereStatement?.predicate)
         let count = Int(_lattice.backend.combinedNearestQueryCount(
             table: T.entityName, bounds: c.bounds, vectors: c.vectors, geos: c.geos, texts: c.texts,
-            where: whereStatement?.predicate, sort: c.sort, limit: Int64(maxLimit),
+            where: effectiveWhere, sort: c.sort, limit: Int64(maxLimit),
             groupBy: groupByColumn, distinctBy: distinctByColumn))
         return Swift.min(count, maxLimit)
     }
@@ -517,9 +529,10 @@ public struct TableNearestResults<T: Model>: NearestResults {
         let effectiveLimit = limit.map { Int($0) } ?? constraintLimit
         let fetchLimit = Int64(Swift.min(effectiveOffset + effectiveLimit, constraintLimit))
 
+        let effectiveWhere = _ScopeSQL.conjoinLiteral(scopeKey: scopeKey, where: whereStatement?.predicate)
         let rows = _lattice.backend.combinedNearestQuery(
             table: T.entityName, bounds: c.bounds, vectors: c.vectors, geos: c.geos, texts: c.texts,
-            where: whereStatement?.predicate, sort: c.sort, limit: fetchLimit,
+            where: effectiveWhere, sort: c.sort, limit: fetchLimit,
             groupBy: groupByColumn, distinctBy: distinctByColumn)
 
         var results: [_NearestMatch<T>] = []
@@ -567,7 +580,7 @@ public struct TableNearestResults<T: Model>: NearestResults {
             preconditionFailure()
         }
         let constraint = BoundsConstraint(keyPath: keyPath, minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
-        return Self(lattice: _lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, proximity: self.proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return Self(lattice: _lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, proximity: self.proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func nearest<V: VectorElement>(
@@ -584,7 +597,7 @@ public struct TableNearestResults<T: Model>: NearestResults {
         }
         let constraint = VectorConstraint(keyPath: keyPath, queryVector: queryVector, k: k, metric: metric)
         return Self(lattice: _lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: self.boundsConstraint,
-                    proximity: .conjunction(self.proximity, .vector(constraint)), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                    proximity: .conjunction(self.proximity, .vector(constraint)), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func nearest<G: GeoboundsProperty>(
@@ -617,7 +630,8 @@ public struct TableNearestResults<T: Model>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: combined,
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -644,7 +658,8 @@ public struct TableNearestResults<T: Model>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: .conjunction(self.proximity, .text(constraint)),
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 }
@@ -665,6 +680,7 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
     internal let proximity: ProximityType
     internal let groupByColumn: String?
     internal let distinctByColumn: String?
+    internal let scopeKey: String?
 
     init(lattice: Lattice,
          whereStatement: Query<Bool>? = nil,
@@ -672,7 +688,8 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
          boundsConstraint: BoundsConstraint? = nil,
          proximity: ProximityType,
          groupByColumn: String? = nil,
-         distinctByColumn: String? = nil) {
+         distinctByColumn: String? = nil,
+         scopeKey: String? = nil) {
         self._lattice = lattice
         self.whereStatement = whereStatement
         self.sortStatement = sortStatement
@@ -680,6 +697,7 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
         self.proximity = proximity
         self.groupByColumn = groupByColumn
         self.distinctByColumn = distinctByColumn
+        self.scopeKey = scopeKey
     }
 
     private var firstType: any Model.Type {
@@ -722,7 +740,8 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: proximity,
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -740,7 +759,8 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: proximity,
             groupByColumn: columnName,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -758,7 +778,8 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: proximity,
             groupByColumn: groupByColumn,
-            distinctByColumn: columnName
+            distinctByColumn: columnName,
+            scopeKey: scopeKey
         )
     }
 
@@ -786,7 +807,7 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
                      whereStatement: whereStatement,
                      sortStatement: .init(descriptor: .keyPath(column),
                                           order: order),
-                     boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                     boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func sortedBy(_ sortDescriptor: NearestSortDescriptor<Element>) -> Self {
@@ -794,24 +815,30 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
         case .geoDistance(let sortOrder):
             return .init(lattice: self._lattice,
                          whereStatement: whereStatement,
-                         sortStatement: .init(descriptor: .geoDistance, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                         sortStatement: .init(descriptor: .geoDistance, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
         case .vectorDistance(let sortOrder):
             return .init(lattice: self._lattice,
                          whereStatement: whereStatement,
-                         sortStatement: .init(descriptor: .vectorDistance, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                         sortStatement: .init(descriptor: .vectorDistance, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
         case .textRank(let sortOrder):
             return .init(lattice: self._lattice,
                          whereStatement: whereStatement,
-                         sortStatement: .init(descriptor: .textRank, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                         sortStatement: .init(descriptor: .textRank, order: sortOrder), boundsConstraint: boundsConstraint, proximity: proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
         }
     }
 
     public func observe(_ observer: @escaping (CollectionChange) -> Void) -> AnyCancellable {
         var cancellables: [AnyCancellable] = []
         for type in repeat (each M).self {
-            cancellables.append(_lattice.observe(type.self, where: self.whereStatement) { change in
-                observer(change)
-            })
+            if let scopeKey {
+                cancellables.append(_lattice._observeScoped(type.self, scopeKey: scopeKey, where: self.whereStatement) { change in
+                    observer(change)
+                })
+            } else {
+                cancellables.append(_lattice.observe(type.self, where: self.whereStatement) { change in
+                    observer(change)
+                })
+            }
         }
         return AnyCancellable {
             cancellables.forEach { $0.cancel() }
@@ -870,8 +897,9 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
             cxxTexts.push_back(cxxTc)
         }
 
-        let whereClause: lattice.OptionalString = if let whereStatement {
-            lattice.string_to_optional(std.string(whereStatement.predicate))
+        let effectiveWhere = _ScopeSQL.conjoinLiteral(scopeKey: scopeKey, where: whereStatement?.predicate)
+        let whereClause: lattice.OptionalString = if let effectiveWhere {
+            lattice.string_to_optional(std.string(effectiveWhere))
         } else { .init() }
 
         var cxxSort = lattice.sort_descriptor()
@@ -985,8 +1013,9 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
         }
 
         // Build where clause
-        let whereClause: lattice.OptionalString = if let whereStatement {
-            lattice.string_to_optional(std.string(whereStatement.predicate))
+        let effectiveWhere = _ScopeSQL.conjoinLiteral(scopeKey: scopeKey, where: whereStatement?.predicate)
+        let whereClause: lattice.OptionalString = if let effectiveWhere {
+            lattice.string_to_optional(std.string(effectiveWhere))
         } else {
             .init()
         }
@@ -1110,7 +1139,7 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
             preconditionFailure()
         }
         let constraint = BoundsConstraint(keyPath: keyPath, minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
-        return Self(lattice: _lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, proximity: self.proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return Self(lattice: _lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, proximity: self.proximity, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func nearest<V: VectorElement>(
@@ -1127,7 +1156,7 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
         }
         let constraint = VectorConstraint(keyPath: keyPath, queryVector: queryVector, k: k, metric: metric)
         return Self(lattice: _lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: self.boundsConstraint,
-                    proximity: .conjunction(self.proximity, .vector(constraint)), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+                    proximity: .conjunction(self.proximity, .vector(constraint)), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func nearest<G: GeoboundsProperty>(
@@ -1160,7 +1189,8 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: combined,
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -1195,7 +1225,8 @@ package struct _VirtualNearestResults<each M: Model, T>: NearestResults {
             boundsConstraint: boundsConstraint,
             proximity: .conjunction(self.proximity, .text(constraint)),
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 }

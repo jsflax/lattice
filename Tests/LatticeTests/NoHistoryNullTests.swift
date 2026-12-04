@@ -168,9 +168,9 @@ final class NoHistoryNullTests: BaseTest {
     }
 
     @Test func insertNullsAreMarkedAndBothRelayHopsKeepTheClear() throws {
-        let source = try testLattice(NullableStreamedMessage.self)
-        let relay = try testLattice(NullableStreamedMessage.self)
-        let target = try testLattice(NullableStreamedMessage.self)
+        let source = try testFullAuditLattice(NullableStreamedMessage.self)
+        let relay = try testFullAuditLattice(NullableStreamedMessage.self)
+        let target = try testFullAuditLattice(NullableStreamedMessage.self)
         let message = NullableStreamedMessage(); message.body = "first"
         try source.add(message)
         let inserted = source.lateBindNoHistory(source.eventsAfter(id: 0).snapshot())
@@ -192,7 +192,7 @@ final class NoHistoryNullTests: BaseTest {
     }
 
     @Test func legacyRawNullAndMarkedRequiredNullDoNotOverwriteRequiredValue() throws {
-        let store = try testLattice(NullableStreamedMessage.self)
+        let store = try testFullAuditLattice(NullableStreamedMessage.self)
         let message = NullableStreamedMessage(); message.body = "first"
         try store.add(message)
         for marked in [false, true] {
@@ -208,9 +208,9 @@ final class NoHistoryNullTests: BaseTest {
     }
 
     @Test func actualCoreSnapshotKeepsProvenanceAcrossSwiftAndPersistedRelayEncoding() throws {
-        let source = try testLattice(NullableStreamedMessage.self)
-        let relay = try testLattice(NullableStreamedMessage.self)
-        let target = try testLattice(NullableStreamedMessage.self)
+        let source = try testFullAuditLattice(NullableStreamedMessage.self)
+        let relay = try testFullAuditLattice(NullableStreamedMessage.self)
+        let target = try testFullAuditLattice(NullableStreamedMessage.self)
         let message = NullableStreamedMessage(); message.body = "existing target value"
         try source.add(message)
         let first = source.lateBindNoHistory(source.eventsAfter(id: 0).snapshot())
@@ -245,7 +245,7 @@ final class NoHistoryNullTests: BaseTest {
     }
 
     @Test func missingManagedProvenanceRefusesEncodingInsteadOfDowngradingTheSnapshot() throws {
-        let store = try testLattice(NullableStreamedMessage.self)
+        let store = try testFullAuditLattice(NullableStreamedMessage.self)
         try store.add(NullableStreamedMessage())
         #expect(store.forceCompactHistory() > 0)
         let managed = try #require(store.eventsAfter(id: 0).snapshot().first {

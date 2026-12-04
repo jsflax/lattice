@@ -44,6 +44,16 @@ private func qualifyTypeReferences(propertyType: String, fullTypePath: String, s
     return result
 }
 
+private func attributeSimpleName(of attribute: AttributeSyntax) -> String? {
+    if let ident = attribute.attributeName.as(IdentifierTypeSyntax.self) {
+        return ident.name.text
+    }
+    if let member = attribute.attributeName.as(MemberTypeSyntax.self) {
+        return member.name.text
+    }
+    return nil
+}
+
 private struct MemberView {
     let name: String
     var mappedName: String?
@@ -54,7 +64,8 @@ private struct MemberView {
     var isOptional: Bool = false
     var attributeKey: String?
     /// Every attribute NAME on the declaration (`attributeKey` keeps only the
-    /// first, which is how `@NoHistory @Indexed` would otherwise lose one).
+    /// first, which is how `@NoHistory @Indexed` or `@Indexed @Unique` would
+    /// otherwise lose subsequent attributes).
     var attributeNames: [String] = []
     var isTransient: Bool {
         // `attributeKey` holds the bare identifier ("Transient"), never the
@@ -62,7 +73,7 @@ private struct MemberView {
         attributeKey == "Transient" || attributeNames.contains("Transient")
     }
     var isRelation: Bool {
-        attributeKey == "Relation"
+        attributeKey == "Relation" || attributeNames.contains("Relation")
     }
     var isFullText: Bool {
         attributeKey == "FullText" || attributeNames.contains("FullText")
@@ -75,7 +86,8 @@ private struct MemberView {
     var isNoHistory: Bool {
         attributeKey == "NoHistory" || attributeNames.contains("NoHistory")
     }
-    var constraint: Constraint?
+    var constraints: [Constraint] = []
+    var constraint: Constraint? { constraints.first }
     var assignment: String?
     var initializerSyntax: ExprSyntax? = nil
     var isComputed: Bool = false       // Flag for computed properties
@@ -113,67 +125,61 @@ private func view(for member: VariableDeclSyntax) -> MemberView? {
 
     var memberView = MemberView(name: "\(identifier.trimmed)", type: type.trimmedDescription, unwrappedType: unwrappedType.trimmedDescription, isOptional: isOptional, attributeKey: nil)
 
-    // Extract attributeKey if available.
-//    if let attribute = decl.attributes.first?.as(AttributeSyntax.self),
-//       let firstArgument = attribute.arguments?.as(LabeledExprListSyntax.self)?.first,
-//       let literal = firstArgument.expression.as(StringLiteralExprSyntax.self) {
-//        memberView.attributeKey = "\(literal.segments)"
-//    }
-    memberView.attributeNames = decl.attributes.compactMap {
-        $0.as(AttributeSyntax.self)?.attributeName.as(IdentifierTypeSyntax.self)?.name.text
-    }
-    if memberView.attributeKey == nil {
-        if let attribute = decl.attributes.first?.as(AttributeSyntax.self) {
-//            throw MacroError.message(attribute.debugDescription)
-            memberView.attributeKey = attribute.attributeName.as(IdentifierTypeSyntax.self)!.name.text
-            if memberView.attributeKey == "Unique" {
-                var constraint = Constraint(columns: [memberView.name], allowsUpsert: false)
-                if let arguments = attribute.arguments?.as(LabeledExprListSyntax.self) {
-                    arguments.forEach {
-                        if $0.label?.text == "compoundedWith" {
-                            $0.expression.as(KeyPathExprSyntax.self).map {
-                                constraint.columns.append("\($0.components.first!.component)")
-                            }
-                        } else if $0.label == nil {
-                            $0.expression.as(KeyPathExprSyntax.self).map {
-                                constraint.columns.append("\($0.components.first!.component)")
-                            }
-
-                        } else if $0.label?.text == "allowsUpsert" {
-
-                            // named boolean argument
-                            if let boolLit = $0.expression.as(BooleanLiteralExprSyntax.self) {
-                                constraint.allowsUpsert = (boolLit.literal.text == "true")
-                            }
+    // Scan every attribute on the declaration so `@Unique`, `@Property(name:)`,
+    // `@Indexed`, `@NoHistory`, `@FullText`, `@Transient`, `@Relation`,
+    // `@CodingKey`, and `@CodableIgnored` compose reliably in any order.
+    var pendingUniques: [(extraColumns: [String], allowsUpsert: Bool)] = []
+    for attr in decl.attributes {
+        guard let attribute = attr.as(AttributeSyntax.self),
+              let attrName = attributeSimpleName(of: attribute) else {
+            continue
+        }
+        memberView.attributeNames.append(attrName)
+        if memberView.attributeKey == nil {
+            memberView.attributeKey = attrName
+        }
+        switch attrName {
+        case "Unique":
+            var extraColumns: [String] = []
+            var allowsUpsert = false
+            if let arguments = attribute.arguments?.as(LabeledExprListSyntax.self) {
+                for argument in arguments {
+                    if argument.label?.text == "compoundedWith" || argument.label == nil {
+                        if let keyPath = argument.expression.as(KeyPathExprSyntax.self),
+                           let firstComponent = keyPath.components.first {
+                            extraColumns.append("\(firstComponent.component.trimmedDescription)")
                         }
-                    }
-                }
-                memberView.constraint = constraint
-            } else if memberView.attributeKey == "Property" {
-                if let arguments = attribute.arguments?.as(LabeledExprListSyntax.self) {
-                    arguments.forEach {
-                        if $0.label?.text == "name" {
-                            if let strLit = $0.expression.as(StringLiteralExprSyntax.self) {
-                                memberView.mappedName = strLit.representedLiteralValue
-                            }
-                        }
+                    } else if argument.label?.text == "allowsUpsert",
+                              let boolLit = argument.expression.as(BooleanLiteralExprSyntax.self) {
+                        allowsUpsert = (boolLit.literal.text == "true")
                     }
                 }
             }
-        }
-    }
-    // Check for @CodingKey("...") and @CodableIgnored attributes
-    for attr in decl.attributes {
-        if let simpleAttr = attr.as(AttributeSyntax.self) {
-            let attrName = simpleAttr.attributeName.as(IdentifierTypeSyntax.self)?.name.text
-            if attrName == "CodingKey",
-               let arguments = simpleAttr.arguments?.as(LabeledExprListSyntax.self),
+            pendingUniques.append((extraColumns: extraColumns, allowsUpsert: allowsUpsert))
+        case "Property":
+            if let arguments = attribute.arguments?.as(LabeledExprListSyntax.self) {
+                for argument in arguments where argument.label?.text == "name" {
+                    if let strLit = argument.expression.as(StringLiteralExprSyntax.self) {
+                        memberView.mappedName = strLit.representedLiteralValue
+                    }
+                }
+            }
+        case "CodingKey":
+            if let arguments = attribute.arguments?.as(LabeledExprListSyntax.self),
                let firstArg = arguments.first,
                let strLit = firstArg.expression.as(StringLiteralExprSyntax.self) {
                 memberView.codingKey = strLit.representedLiteralValue
-            } else if attrName == "CodableIgnored" {
-                memberView.isCodableIgnored = true
             }
+        case "CodableIgnored":
+            memberView.isCodableIgnored = true
+        default:
+            break
+        }
+    }
+    if !pendingUniques.isEmpty {
+        let primaryColumn = memberView.mappedName ?? memberView.name
+        memberView.constraints = pendingUniques.map { entry in
+            Constraint(columns: [primaryColumn] + entry.extraColumns, allowsUpsert: entry.allowsUpsert)
         }
     }
 
@@ -759,7 +765,7 @@ class ModelMacro: MemberMacro, ExtensionMacro, MemberAttributeMacro {
         // Only checked when no explicit @Property(name:) mapping is provided.
         let hasMappedProperty = variableDecl.attributes.contains(where: { attr in
             guard let simpleAttr = attr.as(AttributeSyntax.self),
-                  simpleAttr.attributeName.description.trimmingCharacters(in: .whitespacesAndNewlines) == "Property",
+                  attributeSimpleName(of: simpleAttr) == "Property",
                   let args = simpleAttr.arguments?.as(LabeledExprListSyntax.self),
                   args.contains(where: { $0.label?.text == "name" }) else { return false }
             return true
@@ -794,11 +800,11 @@ class ModelMacro: MemberMacro, ExtensionMacro, MemberAttributeMacro {
         // Check if the variable already has the @Property attribute.
         let attributes = variableDecl.attributes
         for attr in attributes {
-            if let simpleAttr = attr.as(AttributeSyntax.self) {
-                let attrName = simpleAttr.attributeName.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let simpleAttr = attr.as(AttributeSyntax.self),
+               let attrName = attributeSimpleName(of: simpleAttr) {
                 if attrName == "Property" || attrName == "VirtualLinkProperty"
                     || attrName == "Transient"
-                    || simpleAttr.attributeName.as(IdentifierTypeSyntax.self)?.name.text == "Relation" {
+                    || attrName == "Relation" {
                     // Already has @Property/@VirtualLinkProperty or is ignored as @Transient; do nothing.
                     return []
                 }
@@ -897,12 +903,7 @@ class ModelMacro: MemberMacro, ExtensionMacro, MemberAttributeMacro {
         guard let name = declaration.as(ClassDeclSyntax.self)?.name else {
             fatalError()
         }
-        for member in members {
-            if member.attributeKey == "Relation" {
-//                throw MacroError.message(member.type)
-                members.remove(at: members.firstIndex(where: { $0.name == member.name })!)
-            }
-        }
+        members.removeAll { $0.isRelation }
         let allowedMembers = members.filter { !$0.isComputed && !$0.isTransient && !$0.isRelation }
         // Build the DTO properties (include both computed and stored properties)
         let dtoProperties = members.filter {
@@ -1133,18 +1134,24 @@ class ModelMacro: MemberMacro, ExtensionMacro, MemberAttributeMacro {
             .map { "self._\($0.name)Accessor" }
 //            .joined(separator: ", ")
         var dtoInheritedTypes = inheritedTypes
-        let constraints = members.compactMap {
-            $0.constraint
-        }.map {
+        let mappedColumnNames = Dictionary(
+            members.compactMap { member in
+                member.mappedName.map { (member.name, $0) }
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let resolvedConstraints = members.flatMap(\.constraints).map { constraint in
+            Constraint(
+                columns: constraint.columns.map { mappedColumnNames[$0] ?? $0 },
+                allowsUpsert: constraint.allowsUpsert
+            )
+        }
+        let constraints = resolvedConstraints.map {
             """
             Constraint(columns: \($0.columns), allowsUpsert: \($0.allowsUpsert))
             """
         }
-        if members.compactMap({
-            $0.constraint
-        }).filter({
-            $0.allowsUpsert
-        }).count > 1 {
+        if resolvedConstraints.filter({ $0.allowsUpsert }).count > 1 {
             throw MacroError.message("Only allow one constraint with allowsUpsert set to true.")
         }
         let fullTextNames = members.filter { $0.isFullText && !$0.isComputed }

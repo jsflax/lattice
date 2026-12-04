@@ -8,6 +8,7 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
     public typealias UnderlyingElement = Element
 
     private let _lattice: Lattice
+    internal let scopeKey: String?
     internal let whereStatement: Query<Bool>?
     // Stored as existential to avoid SortDescriptor type metadata link
     // failure on Linux release builds (swift-foundation bug: internal
@@ -110,8 +111,27 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
         let rendered: (sql: String, params: [QueryParameter])? = whereStatement.map {
             boundsConstraint == nil ? $0._parameterizedPredicate() : ($0.predicate, [])
         }
-        let whereSQL = rendered?.sql
-        let params = rendered?.params ?? []
+        let whereSQL: String?
+        let params: [QueryParameter]
+        if boundsConstraint != nil {
+            // Qualify `scopeKey` with the model table name on R*Tree bbox queries:
+            // `List<GeoBounds>` joins the geo-list table `lt`, which also has a
+            // `scopeKey` column in Storage Epoch 10.
+            whereSQL = _ScopeSQL.conjoinLiteral(
+                scopeKey: scopeKey,
+                qualifiedTable: Element.entityName,
+                where: rendered?.sql
+            )
+            params = []
+        } else {
+            let scoped = _ScopeSQL.conjoinParameterized(
+                scopeKey: scopeKey,
+                where: rendered?.sql,
+                params: rendered?.params ?? []
+            )
+            whereSQL = scoped.sql
+            params = scoped.params
+        }
         let orderBySQL: String? = _effectiveOrderBySQL(qualifyTiebreaker: boundsConstraint != nil)
         // Keyset paging needs a total order over stored `(col, id)` values:
         // grouped/distinct rows lack stable `(col, id)` identity and bbox
@@ -313,19 +333,25 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
     /// connection, so their reads see the transaction too.
     private func _inTxnRows(limit: Int64?, offset: Int64?, reuseInstances: Bool, materialized: Bool = false) -> [Element] {
         if let bounds = boundsConstraint {
+            let scopedWhere = _ScopeSQL.conjoinLiteral(
+                scopeKey: scopeKey,
+                qualifiedTable: Element.entityName,
+                where: whereStatement?.predicate
+            )
             let rows = _lattice.backend.objectsWithinBBox(
                 table: Element.entityName, geoColumn: bounds.propertyName,
                 minLat: bounds.minLat, maxLat: bounds.maxLat,
                 minLon: bounds.minLon, maxLon: bounds.maxLon,
-                where: whereStatement?.predicate,
+                where: scopedWhere,
                 orderBy: _effectiveOrderBySQL(qualifyTiebreaker: true),
                 limit: limit, offset: offset, groupBy: groupByColumn)
             return reuseInstances ? rows.map { _reuseOrHydrate($0) }
                                   : rows.map { _snapshotElement($0, materialized: materialized) }
         }
+        let scopedWhere = _ScopeSQL.conjoinLiteral(scopeKey: scopeKey, where: whereStatement?.predicate)
         let rows = _lattice._writerTransactionRows(
             table: Element.entityName,
-            where: whereStatement?.predicate,
+            where: scopedWhere,
             orderBy: _effectiveOrderBySQL(qualifyTiebreaker: false),
             limit: limit, offset: offset,
             groupBy: groupByColumn, distinctBy: distinctByColumn)
@@ -337,14 +363,20 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
     /// spatial count, which the bridge already runs on the writer).
     private func _inTxnCount() -> Int {
         if let bounds = boundsConstraint {
+            let scopedWhere = _ScopeSQL.conjoinLiteral(
+                scopeKey: scopeKey,
+                qualifiedTable: Element.entityName,
+                where: whereStatement?.predicate
+            )
             return Int(_lattice.backend.countWithinBBox(
                 table: Element.entityName, geoColumn: bounds.propertyName,
                 minLat: bounds.minLat, maxLat: bounds.maxLat,
                 minLon: bounds.minLon, maxLon: bounds.maxLon,
-                where: whereStatement?.predicate))
+                where: scopedWhere))
         }
+        let scopedWhere = _ScopeSQL.conjoinLiteral(scopeKey: scopeKey, where: whereStatement?.predicate)
         return _lattice._writerTransactionCount(table: Element.entityName,
-                                                where: whereStatement?.predicate,
+                                                where: scopedWhere,
                                                 groupBy: groupByColumn,
                                                 distinctBy: distinctByColumn)
     }
@@ -817,8 +849,13 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
     }
 
     private func snapshotWithBounds(_ bounds: BoundsConstraint, limit: Int64?, offset: Int64?, materialized: Bool) -> [Element] {
+        let scopedWhere = _ScopeSQL.conjoinLiteral(
+            scopeKey: scopeKey,
+            qualifiedTable: Element.entityName,
+            where: whereStatement?.predicate
+        )
         return _gatedLiveRead {
-            _lattice.backend.objectsWithinBBox(table: Element.entityName, geoColumn: bounds.propertyName, minLat: bounds.minLat, maxLat: bounds.maxLat, minLon: bounds.minLon, maxLon: bounds.maxLon, where: whereStatement?.predicate, orderBy: _effectiveOrderBySQL(qualifyTiebreaker: true), limit: limit, offset: offset, groupBy: groupByColumn).map { _snapshotElement($0, materialized: materialized) }
+            _lattice.backend.objectsWithinBBox(table: Element.entityName, geoColumn: bounds.propertyName, minLat: bounds.minLat, maxLat: bounds.maxLat, minLon: bounds.minLon, maxLon: bounds.maxLon, where: scopedWhere, orderBy: _effectiveOrderBySQL(qualifyTiebreaker: true), limit: limit, offset: offset, groupBy: groupByColumn).map { _snapshotElement($0, materialized: materialized) }
         }
     }
 
@@ -989,8 +1026,9 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
         })
     }
 
-    init(_ lattice: Lattice, whereStatement: Query<Bool>? = nil, sortStatement: (any SortComparator)? = nil, boundsConstraint: BoundsConstraint? = nil, groupByColumn: String? = nil, distinctByColumn: String? = nil) {
+    init(_ lattice: Lattice, scopeKey: String? = nil, whereStatement: Query<Bool>? = nil, sortStatement: (any SortComparator)? = nil, boundsConstraint: BoundsConstraint? = nil, groupByColumn: String? = nil, distinctByColumn: String? = nil) {
         self._lattice = lattice
+        self.scopeKey = scopeKey
         self.whereStatement = whereStatement
         self.sortStatement = sortStatement
         self.boundsConstraint = boundsConstraint
@@ -998,8 +1036,9 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
         self.distinctByColumn = distinctByColumn
     }
 
-    init(_ lattice: Lattice, whereStatement: Predicate<Element>, sortStatement: (any SortComparator)? = nil) {
+    init(_ lattice: Lattice, scopeKey: String? = nil, whereStatement: Predicate<Element>, sortStatement: (any SortComparator)? = nil) {
         self._lattice = lattice
+        self.scopeKey = scopeKey
         self.whereStatement = whereStatement(Query())
         self.sortStatement = sortStatement
         self.boundsConstraint = nil
@@ -1009,20 +1048,20 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
 
     @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
     public func sortedBy(_ sortDescriptor: SortDescriptor<Element>) -> TableResults<Element> {
-        return TableResults(_lattice, whereStatement: whereStatement, sortStatement: sortDescriptor, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return TableResults(_lattice, scopeKey: scopeKey, whereStatement: whereStatement, sortStatement: sortDescriptor, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
     }
 
     /// Key-path based sort, available on all deployment targets (unlike the
     /// `SortDescriptor` overload, whose `keyPath` is iOS 17+). Resolves the
     /// column at call time and stores it as a `KeyPathSort`.
     public func sortedBy<V>(_ keyPath: KeyPath<Element, V>, order: SortOrder = .forward) -> TableResults<Element> {
-        return TableResults(_lattice, whereStatement: whereStatement, sortStatement: KeyPathSort<Element>(column: _name(for: keyPath), order: order), boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return TableResults(_lattice, scopeKey: scopeKey, whereStatement: whereStatement, sortStatement: KeyPathSort<Element>(column: _name(for: keyPath), order: order), boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
     }
 
     /// Applies a pre-resolved `KeyPathSort` (used by `@LatticeQuery`, which
     /// resolves the column from a key path up front so it works on iOS 15).
     internal func _sorted(by comparator: KeyPathSort<Element>) -> TableResults<Element> {
-        return TableResults(_lattice, whereStatement: whereStatement, sortStatement: comparator, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return TableResults(_lattice, scopeKey: scopeKey, whereStatement: whereStatement, sortStatement: comparator, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
     }
 
     public func `where`(_ query: ((Query<Element>) -> Query<Bool>)) -> TableResults<Element> {
@@ -1036,7 +1075,7 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
             } else {
                 firstResult
             }
-            return TableResults(_lattice, whereStatement: combined, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+            return TableResults(_lattice, scopeKey: scopeKey, whereStatement: combined, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
         }
 
         // Union path: build a SQL CASE WHEN from variant runs.
@@ -1074,7 +1113,7 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
         } else {
             result
         }
-        return TableResults(_lattice, whereStatement: combined, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return TableResults(_lattice, scopeKey: scopeKey, whereStatement: combined, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
     }
 
     /// One live, coherent scalar query on this lattice's current read route.
@@ -1107,11 +1146,11 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
     }
 
     public func group<Key: Hashable>(by keyPath: KeyPath<Element, Key>) -> TableResults<Element> {
-        return TableResults(_lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: _name(for: keyPath), distinctByColumn: distinctByColumn)
+        return TableResults(_lattice, scopeKey: scopeKey, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: _name(for: keyPath), distinctByColumn: distinctByColumn)
     }
 
     public func distinct<Key: Hashable>(by keyPath: KeyPath<Element, Key>) -> TableResults<Element> {
-        return TableResults(_lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: _name(for: keyPath))
+        return TableResults(_lattice, scopeKey: scopeKey, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: _name(for: keyPath))
     }
 
     public var startIndex: Int { 0 }
@@ -1209,7 +1248,12 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
     /// blocking parks that executor (MainActor means the main thread) and
     /// deadlocks if the work being waited for needs the same actor.
     public func observe(_ observer: @escaping (CollectionChange) -> Void) -> AnyCancellable {
-        _lattice.observe(Element.self, where: self.whereStatement) { change in
+        if let scopeKey {
+            return _lattice._observeScoped(Element.self, scopeKey: scopeKey, where: self.whereStatement) { change in
+                observer(change)
+            }
+        }
+        return _lattice.observe(Element.self, where: self.whereStatement) { change in
             observer(change)
         }
     }
@@ -1249,7 +1293,8 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
             boundsConstraint: boundsConstraint,
             proximity: .vector(constraint),
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -1275,7 +1320,7 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
         minLon: Double, maxLon: Double
     ) -> TableResults<Element> {
         let constraint = BoundsConstraint(keyPath: keyPath, minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
-        return TableResults(_lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return TableResults(_lattice, scopeKey: scopeKey, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
     }
 
     // MARK: - Geo Nearest (proximity search)
@@ -1307,7 +1352,8 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
             boundsConstraint: boundsConstraint,
             proximity: .geo(constraint),
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -1336,7 +1382,8 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
             boundsConstraint: boundsConstraint,
             proximity: .text(constraint),
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -1363,7 +1410,8 @@ public final class TableResults<Element>: Results, ObservableObject, @unchecked 
             boundsConstraint: boundsConstraint,
             proximity: .text(constraint),
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 }

@@ -31,7 +31,7 @@ final class NoHistoryTests: BaseTest {
     }
 
     @Test func updateAuditRowNamesTheColumnWithoutItsValue() throws {
-        let l = try testLattice(StreamedMessage.self)
+        let l = try testFullAuditLattice(StreamedMessage.self)
         let m = StreamedMessage(); m.author = "scout"; m.text = "first"
         try l.add(m)
         // INSERT keeps the value.
@@ -66,7 +66,7 @@ final class NoHistoryTests: BaseTest {
     }
 
     @Test func lateBindingFillsTheLiveValueAndDropsAGoneRow() throws {
-        let l = try testLattice(StreamedMessage.self)
+        let l = try testFullAuditLattice(StreamedMessage.self)
         let m = StreamedMessage(); m.text = "v1"
         try l.add(m)
         for i in 2...5 { l.transaction { m.text = "v\(i)" } }
@@ -119,8 +119,8 @@ final class NoHistoryTests: BaseTest {
     }
 
     @Test func nullableValuesAndClearsSurviveEncodedReplayWithoutRewritingHistory() throws {
-        let source = try testLattice(NullableReplayMessage.self)
-        let receiver = try testLattice(NullableReplayMessage.self)
+        let source = try testFullAuditLattice(NullableReplayMessage.self)
+        let receiver = try testFullAuditLattice(NullableReplayMessage.self)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let message = NullableReplayMessage()
@@ -179,8 +179,8 @@ final class NoHistoryTests: BaseTest {
     }
 
     @Test func deletedNullableRowDropsLiveFieldsAndStillReplaysItsDeletion() throws {
-        let source = try testLattice(NullableReplayMessage.self)
-        let receiver = try testLattice(NullableReplayMessage.self)
+        let source = try testFullAuditLattice(NullableReplayMessage.self)
+        let receiver = try testFullAuditLattice(NullableReplayMessage.self)
         let message = NullableReplayMessage()
         message.text = "initial"
         message.fetchedAt = Date(timeIntervalSince1970: 1_700_000_000)

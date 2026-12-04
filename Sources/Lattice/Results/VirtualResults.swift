@@ -45,6 +45,7 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
     internal let boundsConstraint: BoundsConstraint?
     internal let groupByColumn: String?
     internal let distinctByColumn: String?
+    internal let scopeKey: String?
 
     // MARK: - Observation infrastructure
     #if canImport(Combine)
@@ -57,20 +58,21 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
     #endif
 
     public func _addType<Q: Model>(_ type: Q.Type) -> any VirtualResults<Element> {
-        _VirtualResults<repeat each M, Q, Element>.init(self._lattice)
+        _VirtualResults<repeat each M, Q, Element>.init(self._lattice, scopeKey: self.scopeKey)
     }
 
     package func merge<each V: Model>(other virtualResults: _VirtualResults<repeat each V, Element>) -> _VirtualResults<repeat each M, repeat each V, Element> {
-        return .init(self._lattice)
+        return .init(self._lattice, scopeKey: self.scopeKey)
     }
 
-    package init(types: repeat (each M).Type, proto: Element.Type, lattice: Lattice) {
+    package init(types: repeat (each M).Type, proto: Element.Type, lattice: Lattice, scopeKey: String? = nil) {
         self._lattice = lattice
         whereStatement = nil
         sortStatement = nil
         boundsConstraint = nil
         groupByColumn = nil
         distinctByColumn = nil
+        self.scopeKey = scopeKey
     }
     private var firstType: any Model.Type {
         for t in repeat (each M).self {
@@ -102,7 +104,7 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
         let orderBy: String? = _sortColumn.map { "\($0.name) \($0.order == .forward ? "ASC" : "DESC")" }
         // Union queries emit the predicate ONCE PER TABLE; the core replicates
         // the bindings to match (see query_union_rows).
-        let rendered = whereStatement?._parameterizedPredicate()
+        let rendered = _ScopeSQL.conjoinParameterized(scopeKey: scopeKey, rendered: whereStatement?._parameterizedPredicate())
         let cxxResults = _lattice.backend.unionObjects(tables: self.tableNames, where: rendered?.sql, orderBy: orderBy, limit: limit, offset: offset, params: rendered?.params ?? [])
         
         for row in cxxResults {
@@ -117,23 +119,25 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
         return objects
     }
     
-    init(_ lattice: Lattice, whereStatement: Query<Bool>? = nil, sortStatement: (any SortComparator)? = nil, boundsConstraint: BoundsConstraint? = nil, groupByColumn: String? = nil, distinctByColumn: String? = nil) {
+    init(_ lattice: Lattice, whereStatement: Query<Bool>? = nil, sortStatement: (any SortComparator)? = nil, boundsConstraint: BoundsConstraint? = nil, groupByColumn: String? = nil, distinctByColumn: String? = nil, scopeKey: String? = nil) {
         self._lattice = lattice
         self.whereStatement = whereStatement
         self.sortStatement = sortStatement
         self.boundsConstraint = boundsConstraint
         self.groupByColumn = groupByColumn
         self.distinctByColumn = distinctByColumn
+        self.scopeKey = scopeKey
 
     }
 
-    init(_ lattice: Lattice, whereStatement: Predicate<Element>, sortStatement: (any SortComparator)? = nil) {
+    init(_ lattice: Lattice, whereStatement: Predicate<Element>, sortStatement: (any SortComparator)? = nil, scopeKey: String? = nil) {
         self._lattice = lattice
         self.whereStatement = whereStatement(Query())
         self.sortStatement = sortStatement
         self.boundsConstraint = nil
         self.groupByColumn = nil
         self.distinctByColumn = nil
+        self.scopeKey = scopeKey
 
     }
     
@@ -149,7 +153,8 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
                         sortStatement: sortStatement,
                         boundsConstraint: boundsConstraint,
                         groupByColumn: groupByColumn,
-                        distinctByColumn: distinctByColumn)
+                        distinctByColumn: distinctByColumn,
+                        scopeKey: scopeKey)
         }
         // Structurally unreachable: the pack is never empty (see firstType).
         preconditionFailure("virtual results with an empty model-type pack")
@@ -157,13 +162,13 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
 
     @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
     public func sortedBy(_ sortDescriptor: SortDescriptor<Element>) -> _VirtualResults<repeat each M, Element> {
-        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: sortDescriptor, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: sortDescriptor, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     /// Key-path based sort, available on all deployment targets (the
     /// `SortDescriptor` overload's `keyPath` is iOS 17+).
     public func sortedBy<V>(_ keyPath: KeyPath<Element, V>, order: SortOrder = .forward) -> _VirtualResults<repeat each M, Element> {
-        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: KeyPathSort<Element>(column: nameForKeyPath(keyPath), order: order), boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: KeyPathSort<Element>(column: nameForKeyPath(keyPath), order: order), boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func group<Key: Hashable>(by keyPath: KeyPath<Element, Key>) -> _VirtualResults<repeat each M, Element> {
@@ -173,7 +178,7 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
         }
         _ = virtualInst[keyPath: keyPath]
         let columnName = inst._lastKeyPathUsed ?? "id"
-        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: columnName, distinctByColumn: distinctByColumn)
+        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: columnName, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func distinct<Key: Hashable>(by keyPath: KeyPath<Element, Key>) -> _VirtualResults<repeat each M, Element> {
@@ -183,15 +188,21 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
         }
         _ = virtualInst[keyPath: keyPath]
         let columnName = inst._lastKeyPathUsed ?? "id"
-        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: columnName)
+        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: columnName, scopeKey: scopeKey)
     }
     
     public func observe(_ observer: @escaping (CollectionChange) -> Void) -> AnyCancellable {
         var cancellables: [AnyCancellable] = []
         for t in repeat (each M).self {
-            cancellables.append(_lattice.observe(t.self, where: self.whereStatement) { change in
-                observer(change)
-            })
+            if let scopeKey {
+                cancellables.append(_lattice._observeScoped(t.self, scopeKey: scopeKey, where: self.whereStatement) { change in
+                    observer(change)
+                })
+            } else {
+                cancellables.append(_lattice.observe(t.self, where: self.whereStatement) { change in
+                    observer(change)
+                })
+            }
         }
         return AnyCancellable {
             cancellables.forEach { $0.cancel() }
@@ -204,7 +215,7 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
     public var endIndex: Int {
         // Live count from C++
         var count = 0
-        let rendered = whereStatement?._parameterizedPredicate()
+        let rendered = _ScopeSQL.conjoinParameterized(scopeKey: scopeKey, rendered: whereStatement?._parameterizedPredicate())
         for type in repeat (each M).self {
             count += Int(_lattice.backend.count(table: type.entityName, where: rendered?.sql,
                                                 groupBy: nil, distinctBy: nil,
@@ -261,7 +272,8 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
             boundsConstraint: boundsConstraint,
             proximity: .vector(constraint),
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -295,7 +307,7 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
             minLat: minLat, maxLat: maxLat,
             minLon: minLon, maxLon: maxLon
         )
-        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return _VirtualResults(_lattice, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     /// Find objects nearest to a geographic point.
@@ -334,7 +346,8 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
             boundsConstraint: boundsConstraint,
             proximity: .geo(constraint),
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 
@@ -381,7 +394,8 @@ public final class _VirtualResults<each M: Model, Element>: VirtualResults, Obse
             boundsConstraint: boundsConstraint,
             proximity: .text(constraint),
             groupByColumn: groupByColumn,
-            distinctByColumn: distinctByColumn
+            distinctByColumn: distinctByColumn,
+            scopeKey: scopeKey
         )
     }
 }

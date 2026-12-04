@@ -15,13 +15,43 @@ internal final class NIOWebsocketClient: @unchecked Sendable {
     private func withState<T>(_ body: () -> T) -> T {
         stateLock.lock(); defer { stateLock.unlock() }; return body()
     }
-    private func withCurrent(_ attempt: UInt64, _ body: () -> Void) {
-        withState { if generation == attempt && cxxClientPtr != nil { body() } }
-    }
     private let eventLoopGroup: MultiThreadedEventLoopGroup
 
-    // Pointer to the C++ generic_websocket_client for triggering callbacks
+    // Pointer to the C++ generic_websocket_client for triggering callbacks.
+    // Guarded by callbackCond so C++ triggers never run under stateLock (avoiding
+    // AB-BA deadlocks with synchronizer_v2::mutex_ -> transport->send -> stateLock).
+    private let callbackCond = NSCondition()
     private var cxxClientPtr: UnsafeMutableRawPointer?
+    private var destroying = false
+    private var activeTriggersByThread: [ObjectIdentifier: Int] = [:]
+
+    private func withCxxClient(_ body: (UnsafeMutablePointer<lattice.generic_sync_transport>) -> Void) {
+        let threadKey = ObjectIdentifier(Thread.current)
+        callbackCond.lock()
+        guard !destroying, let ptr = cxxClientPtr else {
+            callbackCond.unlock()
+            return
+        }
+        activeTriggersByThread[threadKey, default: 0] += 1
+        callbackCond.unlock()
+
+        defer {
+            callbackCond.lock()
+            if let count = activeTriggersByThread[threadKey] {
+                if count <= 1 {
+                    activeTriggersByThread.removeValue(forKey: threadKey)
+                } else {
+                    activeTriggersByThread[threadKey] = count - 1
+                }
+            }
+            if destroying {
+                callbackCond.broadcast()
+            }
+            callbackCond.unlock()
+        }
+
+        body(ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self))
+    }
 
     init() {
         eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
@@ -67,10 +97,15 @@ internal final class NIOWebsocketClient: @unchecked Sendable {
         cxxPtr.pointee.set_destroy_callback { ptr in
             guard let ptr else { return }
             let client = Unmanaged<NIOWebsocketClient>.fromOpaque(ptr).takeRetainedValue()
-            client.withState {
-                client.performDisconnect()
-                client.cxxClientPtr = nil
+            client.performDisconnect()
+            let selfThread = ObjectIdentifier(Thread.current)
+            client.callbackCond.lock()
+            client.destroying = true
+            while client.activeTriggersByThread.contains(where: { $0.key != selfThread && $0.value > 0 }) {
+                client.callbackCond.wait()
             }
+            client.cxxClientPtr = nil
+            client.callbackCond.unlock()
         }
 
         return UnsafeMutableRawPointer(cxxPtr)
@@ -102,40 +137,52 @@ internal final class NIOWebsocketClient: @unchecked Sendable {
         let wsConfig = WebSocketClient.Configuration(maxFrameSize: 1 << 28) // 256 MB
         WebSocket.connect(to: wsURL, headers: httpHeaders, configuration: wsConfig, on: eventLoopGroup) { [weak self] ws in
             guard let self else { _ = ws.close(code: .normalClosure); return }
-            self.withState {
-                guard self.generation == attempt, self.cxxClientPtr != nil else {
-                    _ = ws.close(code: .normalClosure); return
-                }
+            let admitted = self.withState { () -> Bool in
+                guard self.generation == attempt else { return false }
                 self.ws = ws
                 self.currentState = .open
-                self.triggerOpen()
-
                 ws.onText { [weak self] _, text in
-                    self?.withCurrent(attempt) {
-                        self?.triggerMessage(lattice.transport_message.from_string(std.string(text)))
-                    }
+                    guard let self else { return }
+                    guard self.withState({ self.generation == attempt }) else { return }
+                    self.triggerMessage(lattice.transport_message.from_string(std.string(text)))
                 }
                 ws.onBinary { [weak self] _, buffer in
-                    self?.withCurrent(attempt) {
-                        var buf = buffer
-                        let data = buf.readBytes(length: buf.readableBytes) ?? []
-                        var vec = lattice.ByteVector()
-                        for byte in data { vec.push_back(byte) }
-                        self?.triggerMessage(lattice.transport_message.from_binary(vec))
-                    }
+                    guard let self else { return }
+                    guard self.withState({ self.generation == attempt }) else { return }
+                    var buf = buffer
+                    let data = buf.readBytes(length: buf.readableBytes) ?? []
+                    var vec = lattice.ByteVector()
+                    for byte in data { vec.push_back(byte) }
+                    self.triggerMessage(lattice.transport_message.from_binary(vec))
                 }
                 ws.onClose.whenComplete { [weak self] _ in
-                    self?.withCurrent(attempt) {
-                        self?.currentState = .closed
-                        self?.ws = nil
-                        self?.triggerClose(code: Int(ws.closeCode.map { UInt16(webSocketErrorCode: $0) } ?? 1000), reason: "")
+                    guard let self else { return }
+                    let shouldNotify = self.withState { () -> Bool in
+                        guard self.generation == attempt else { return false }
+                        self.currentState = .closed
+                        self.ws = nil
+                        return true
+                    }
+                    if shouldNotify {
+                        self.triggerClose(code: Int(ws.closeCode.map { UInt16(webSocketErrorCode: $0) } ?? 1000), reason: "")
                     }
                 }
+                return true
             }
+            if !admitted {
+                _ = ws.close(code: .normalClosure)
+                return
+            }
+            self.triggerOpen()
         }.whenFailure { [weak self] error in
-            self?.withCurrent(attempt) {
-                self?.currentState = .closed
-                self?.triggerError(error.localizedDescription)
+            guard let self else { return }
+            let shouldNotify = self.withState { () -> Bool in
+                guard self.generation == attempt else { return false }
+                self.currentState = .closed
+                return true
+            }
+            if shouldNotify {
+                self.triggerError(error.localizedDescription)
             }
         }
     }
@@ -150,11 +197,11 @@ internal final class NIOWebsocketClient: @unchecked Sendable {
     }
 
     private func performSend(_ message: lattice.transport_message) {
-        stateLock.lock(); defer { stateLock.unlock() }
-        guard let ws = ws else { return }
+        let currentWS = withState { ws }
+        guard let currentWS else { return }
 
         if message.msg_type == .text {
-            ws.send(String(message.as_string()))
+            currentWS.send(String(message.as_string()))
         } else {
             // Index loop, NOT Array(...): the CxxConvertibleToCollection
             // conformance for std.vector jumps through a null witness on
@@ -167,30 +214,26 @@ internal final class NIOWebsocketClient: @unchecked Sendable {
                 bytes.append(vec[i])
                 i += 1
             }
-            ws.send(bytes)
+            currentWS.send(bytes)
         }
     }
 
     // MARK: - C++ trigger methods
 
     private func triggerOpen() {
-        guard let ptr = cxxClientPtr else { return }
-        ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self).pointee.trigger_on_open()
+        withCxxClient { $0.pointee.trigger_on_open() }
     }
 
     private func triggerMessage(_ message: lattice.transport_message) {
-        guard let ptr = cxxClientPtr else { return }
-        ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self).pointee.trigger_on_message(message)
+        withCxxClient { $0.pointee.trigger_on_message(message) }
     }
 
     private func triggerError(_ error: String) {
-        guard let ptr = cxxClientPtr else { return }
-        ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self).pointee.trigger_on_error(std.string(error))
+        withCxxClient { $0.pointee.trigger_on_error(std.string(error)) }
     }
 
     private func triggerClose(code: Int, reason: String) {
-        guard let ptr = cxxClientPtr else { return }
-        ptr.assumingMemoryBound(to: lattice.generic_sync_transport.self).pointee.trigger_on_close(Int32(code), std.string(reason))
+        withCxxClient { $0.pointee.trigger_on_close(Int32(code), std.string(reason)) }
     }
 
     deinit {

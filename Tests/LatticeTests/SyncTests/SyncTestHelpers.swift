@@ -308,7 +308,12 @@ final class TestSyncServer: @unchecked Sendable {
          label: String = "TestSyncServer",
          hooks: Hooks = .init()) async throws {
         // Server-lifetime lattice — constructed BEFORE any handler can fire.
-        let opened = try Lattice(for: models, configuration: configuration)
+        // V1 TestSyncServer relays full AuditLog.changedFields to connected clients.
+        var serverConfig = configuration
+        if !serverConfig.localHistoryWasCustomized {
+            serverConfig.localHistory = .fullAuditLog
+        }
+        let opened = try Lattice(for: models, configuration: serverConfig)
         self.lattice = opened
         self.sockets = SocketStore(label: label)
         self.path = path

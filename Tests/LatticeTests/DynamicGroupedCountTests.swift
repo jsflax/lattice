@@ -24,13 +24,14 @@ struct DynamicGroupedCountTests {
         row.payload = Data(repeating: 7, count: 65_536)
         try store.add(row, preservingGlobalId: id)
     }
-    private func withAuditStore(_ body: (Lattice, URL) throws -> Void) throws {
+    private func withAuditStore(localHistory: LocalHistoryMode = .boundedHeaderRing(),
+                                _ body: (Lattice, URL) throws -> Void) throws {
         // LATTICE_TEST_TMPDIR selects the runner's owned localdev scratch through testTemporaryDirectory.
         let directory = testTemporaryDirectory.appendingPathComponent("dynamic-audit-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("store.sqlite")
         let store = try Lattice(DynamicGroupedItem.self,
-            configuration: .init(fileURL: url, migration: [6: Migration()]))
+            configuration: .init(fileURL: url, migration: [6: Migration()], localHistory: localHistory))
         defer { store.close(); try? FileManager.default.removeItem(at: directory) }
         try body(store, url)
     }
@@ -148,7 +149,7 @@ struct DynamicGroupedCountTests {
     }
 
     @Test func explicitlyRegisteredAuditModelRetainsNonHeaderScalarColumns() throws {
-        try withAuditStore { writer, url in
+        try withAuditStore(localHistory: .fullAuditLog) { writer, url in
             let row = DynamicGroupedItem(); row.scope = "registered"; row.label = "Registered control"
             try writer.add(row)
             let cursor = try writer.auditCursor()
@@ -156,7 +157,7 @@ struct DynamicGroupedCountTests {
             // Augment descriptors only in a read-only handle; do not register AuditLog on a writer.
             // Exact fingerprint admission is deliberately absent for this legacy metadata-path control.
             let reader = try Lattice(DynamicGroupedItem.self, AuditLog.self,
-                configuration: .init(fileURL: url, isReadOnly: true, migration: [6: Migration()]))
+                configuration: .init(fileURL: url, isReadOnly: true, migration: [6: Migration()], localHistory: .fullAuditLog))
             defer { reader.close() }
             #expect(reader.dynamicSchema.contains { $0.name == "AuditLog" })
             let result = try reader.dynamicObjects("AuditLog").where("id = ?")

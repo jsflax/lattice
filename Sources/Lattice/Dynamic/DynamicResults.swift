@@ -24,22 +24,26 @@ public final class DynamicResults: @unchecked Sendable {
     public let tableName: String
     private let whereClause: String?
     private let orderByClause: String?
+    internal let scopeKey: String?
 
     init(backend: any LatticeBackend,
          tableName: String,
          whereClause: String? = nil,
-         orderByClause: String? = nil) {
+         orderByClause: String? = nil,
+         scopeKey: String? = nil) {
         self.backend = backend
         self.tableName = tableName
         self.whereClause = whereClause
         self.orderByClause = orderByClause
+        self.scopeKey = scopeKey
     }
 
     /// AND the given SQL fragment onto the current filter.
     public func `where`(_ sql: String) -> DynamicResults {
         let combined = whereClause.map { "(\($0)) AND (\(sql))" } ?? sql
         return DynamicResults(backend: backend, tableName: tableName,
-                              whereClause: combined, orderByClause: orderByClause)
+                              whereClause: combined, orderByClause: orderByClause,
+                              scopeKey: scopeKey)
     }
 
     /// Append an ORDER BY term. Named `sortedBy` to match the typed results
@@ -48,7 +52,8 @@ public final class DynamicResults: @unchecked Sendable {
         let term = "\(column) \(ascending ? "ASC" : "DESC")"
         let combined = orderByClause.map { "\($0), \(term)" } ?? term
         return DynamicResults(backend: backend, tableName: tableName,
-                              whereClause: whereClause, orderByClause: combined)
+                              whereClause: whereClause, orderByClause: combined,
+                              scopeKey: scopeKey)
     }
 
     /// One live scalar query on the existing read route, without model/payload hydration.
@@ -66,7 +71,7 @@ public final class DynamicResults: @unchecked Sendable {
         }
         let declaredTable = schema.dynamicTableNames().contains(tableName)
         let declaredColumn = declaredTable
-            && Set(schema.dynamicProperties(table: tableName).map(\.name)).union(["id", "globalId"]).contains(column)
+            && Set(schema.dynamicProperties(table: tableName).map(\.name)).union(["id", "globalId", "scopeKey"]).contains(column)
         // Declared tables keep their column validation, including an explicitly supplied AuditLog.
         // Only Core's unregistered built-in audit table receives this header-only fallback.
         let builtInAuditHeader = !declaredTable && tableName == "AuditLog"
@@ -75,20 +80,33 @@ public final class DynamicResults: @unchecked Sendable {
               let grouped = backend as? any GroupedCountBackend else {
             throw Lattice.Error.databaseError("Unsupported dynamic grouped count query")
         }
+        let effectiveWhere: String?
+        let effectiveParams: [QueryParameter]
+        if let scopeKey {
+            // Append scopeKey after caller's WHERE so caller's positional `?`
+            // parameter indices remain unchanged.
+            effectiveWhere = whereClause.map { "(\($0)) AND (\"scopeKey\" = ?)" } ?? "\"scopeKey\" = ?"
+            effectiveParams = parameters + [.text(scopeKey)]
+        } else {
+            effectiveWhere = whereClause
+            effectiveParams = parameters
+        }
         return try grouped.groupedCounts(table: tableName, groupBy: column,
-                                         where: whereClause, distinctBy: nil, params: parameters)
+                                         where: effectiveWhere, distinctBy: nil, params: effectiveParams)
     }
 
     public var count: Int {
-        Int(backend.count(table: tableName, where: whereClause, groupBy: nil, distinctBy: nil))
+        let effectiveWhere = _ScopeSQL.conjoinLiteral(scopeKey: scopeKey, where: whereClause)
+        return Int(backend.count(table: tableName, where: effectiveWhere, groupBy: nil, distinctBy: nil))
     }
 
     /// Materialize matching rows as `DynamicObject`s. The table schema is fetched
     /// once and injected into each object (avoids a per-object lookup).
     public func snapshot(limit: Int? = nil, offset: Int? = nil) -> [DynamicObject] {
         let schema = (backend as? any DynamicSchemaProviding)?.dynamicProperties(table: tableName)
+        let effectiveWhere = _ScopeSQL.conjoinLiteral(scopeKey: scopeKey, where: whereClause)
         let rows = backend.objects(table: tableName,
-                                   where: whereClause, orderBy: orderByClause,
+                                   where: effectiveWhere, orderBy: orderByClause,
                                    limit: limit.map(Int64.init), offset: offset.map(Int64.init),
                                    groupBy: nil, distinctBy: nil)
         return rows.map { DynamicObject(backend: $0, schema: schema) }

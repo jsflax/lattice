@@ -14,6 +14,7 @@ private let latticeQueryLog = OSLog(subsystem: "io.engram.app", category: "Frame
         let predicate: Predicate<T>
         var lastFetched = Date.now
         var lattice: Lattice?
+        var scopeKey: String?
 
         @MainActor var fetchLimit: Int? {
             didSet {
@@ -45,7 +46,12 @@ private let latticeQueryLog = OSLog(subsystem: "io.engram.app", category: "Frame
             }
             LatticePerf.bump(.fetches)
             LatticePerf.emitFetchEvent()
-            wrappedValue = lattice.objects().where(predicate)
+            let base: TableResults<T> = if let scopeKey {
+                lattice.scoped(scopeKey).objects(T.self)
+            } else {
+                lattice.objects()
+            }
+            wrappedValue = base.where(predicate)
             if let sortBy {
                 wrappedValue = wrappedValue._sorted(by: sortBy)
             }
@@ -73,26 +79,34 @@ private let latticeQueryLog = OSLog(subsystem: "io.engram.app", category: "Frame
         private let historyDispatchQueue = DispatchQueue(label: "io.trader.wrapper.history")
         private var cancellable: AnyCancellable?
 
-        @MainActor func updateWrappedValue(lattice: Lattice) {
+        @MainActor func updateWrappedValue(lattice: Lattice, scopeKey: String?) {
             // Rebind when the environment `\.lattice` changes identity (e.g. a hotel
-            // switch, or a re-login after the previous handle was closed/deleted).
+            // switch, or a re-login after the previous handle was closed/deleted),
+            // OR when the effective scope key changes.
             // Identity is the shared C++ ref pointer hash: a reopened DB for the same
             // path gets a fresh `impl_` because `close()` evicts the cache, so this
             // reliably detects the swap. (The previous bind-once guard kept observing
             // the stale — possibly closed — handle forever.)
             if let current = self.lattice,
-               current.backend.identityHash == lattice.backend.identityHash {
-                return  // same handle — keep the existing observation
+               current.backend.identityHash == lattice.backend.identityHash,
+               self.scopeKey == scopeKey {
+                return  // same handle & scope — keep the existing observation
             }
 
-            // Tear down the old observation before re-observing the new handle,
+            // Tear down the old observation before re-observing the new handle/scope,
             // otherwise the stale-handle token leaks and double-fires.
             tokens.forEach { $0.cancel() }
             tokens.removeAll()
 
             self.lattice = lattice
+            self.scopeKey = scopeKey
 
-            lattice.objects().where(predicate).observe { _ in
+            let base: TableResults<T> = if let scopeKey {
+                lattice.scoped(scopeKey).objects(T.self)
+            } else {
+                lattice.objects()
+            }
+            base.where(predicate).observe { _ in
                 Task { @MainActor in
                     self.scheduleFetch()
                 }
@@ -103,6 +117,8 @@ private let latticeQueryLog = OSLog(subsystem: "io.engram.app", category: "Frame
     
     @Environment(\.lattice)
     var lattice: Lattice
+    @Environment(\.latticeScope)
+    var environmentScope: String?
     @MainActor public var wrappedValue: TableResults<T> {
         wrapper.wrappedValue
     }
@@ -115,6 +131,7 @@ private let latticeQueryLog = OSLog(subsystem: "io.engram.app", category: "Frame
     }
 
     private let predicate: Predicate<T>
+    private let explicitScope: String?
     @MainActor public var fetchLimit: Int? {
         get {
             wrapper.fetchLimit
@@ -128,18 +145,30 @@ private let latticeQueryLog = OSLog(subsystem: "io.engram.app", category: "Frame
     @MainActor public init<V>(predicate: @escaping Predicate<T> = { _ in true },
                               fetchLimit: Int? = nil,
                               sort: (any KeyPath<T, V> & Sendable)? = nil,
-                              order: SortOrder? = nil) where V: Comparable {
+                              order: SortOrder? = nil,
+                              scope: String? = nil) where V: Comparable {
         self.predicate = predicate
+        self.explicitScope = scope
         self._wrapper = .init(wrappedValue: Wrapper(predicate: predicate, fetchLimit: fetchLimit, sortBy: sort.map { KeyPathSort<T>(column: _name(for: $0 as PartialKeyPath<T>), order: order ?? .forward) }))
     }
     
-    @MainActor public init(fetchLimit: Int) {
+    @MainActor public init(fetchLimit: Int, scope: String? = nil) {
         self.predicate = { _ in true }
+        self.explicitScope = scope
+        self._wrapper = .init(wrappedValue: Wrapper(predicate: predicate, fetchLimit: fetchLimit, sortBy: nil))
+    }
+
+    /// Creates a scoped `@LatticeQuery` without requiring a sort key path.
+    @MainActor public init(scope: String?,
+                           predicate: @escaping Predicate<T> = { _ in true },
+                           fetchLimit: Int? = nil) {
+        self.predicate = predicate
+        self.explicitScope = scope
         self._wrapper = .init(wrappedValue: Wrapper(predicate: predicate, fetchLimit: fetchLimit, sortBy: nil))
     }
     
     @MainActor public mutating func update() {
-        wrapper.updateWrappedValue(lattice: lattice)
+        wrapper.updateWrappedValue(lattice: lattice, scopeKey: explicitScope ?? environmentScope)
     }
 }
 
@@ -154,6 +183,9 @@ public struct LatticeEnvironmentKey: EnvironmentKey {
 public struct LatticeSchemaEnvironmentKey: EnvironmentKey {
     nonisolated(unsafe) public static var defaultValue: [any Model.Type] = []
 }
+public struct LatticeScopeEnvironmentKey: EnvironmentKey {
+    public static let defaultValue: String? = nil
+}
 
 extension EnvironmentValues {
     public var lattice: Lattice {
@@ -164,6 +196,26 @@ extension EnvironmentValues {
     public var latticeSchema: [any Model.Type] {
         get { self[LatticeSchemaEnvironmentKey.self] }
         set { self[LatticeSchemaEnvironmentKey.self] = newValue }
+    }
+
+    public var latticeScope: String? {
+        get { self[LatticeScopeEnvironmentKey.self] }
+        set { self[LatticeScopeEnvironmentKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// Sets the active Sync v2 scope key for descendant ``LatticeQuery`` properties.
+    public func latticeScope(_ scopeKey: String?) -> some View {
+        environment(\.latticeScope, scopeKey)
+    }
+
+    /// Injects both the root ``Lattice`` and the bound ``ScopedLattice/scope`` into
+    /// the SwiftUI environment so descendant ``LatticeQuery`` properties automatically
+    /// read from and observe that scope.
+    public func lattice(_ scoped: ScopedLattice) -> some View {
+        environment(\.lattice, scoped.rootLattice)
+            .environment(\.latticeScope, scoped.scope)
     }
 }
 

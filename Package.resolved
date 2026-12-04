@@ -1,5 +1,5 @@
 {
-  "originHash" : "67cd43b73d2645b1b93a532c4865409a9890ceb24fd4005a38b0617879e32911",
+  "originHash" : "96461d8fd327a38d18e2c86b5ab719601871e5453750fe5e9bbc6dc129974d49",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -35,15 +35,6 @@
       "state" : {
         "revision" : "a3a85a85214caf642abaa96ae664e4c772a59f6e",
         "version" : "1.4.1"
-      }
-    },
-    {
-      "identity" : "latticecore",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/jsflax/LatticeCore.git",
-      "state" : {
-        "revision" : "4cc4085bd19b8da3efc8fb6127a4cad8af950fb7",
-        "version" : "3.1.1"
       }
     },
     {

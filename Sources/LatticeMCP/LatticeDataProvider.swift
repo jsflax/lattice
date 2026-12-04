@@ -144,13 +144,13 @@ public actor LatticeDataProvider {
         var clauses: [String] = []
         for (field, expected) in identities.sorted(by: { $0.key < $1.key }) {
             let property = schema.properties.first(where: { $0.name == field })
-            guard field == "globalId" || (property?.kind == .primitive && property?.columnType == .text) else {
+            guard field == "globalId" || field == "scopeKey" || (property?.kind == .primitive && property?.columnType == .text) else {
                 if expected.isEmpty && !schema.properties.contains(where: { $0.name == field }) { continue }
                 throw ToolError("scope_schema_unavailable", "The source cannot establish its authorized container identity.")
             }
             let column = identifier(field)
             let value = "'" + expected.replacingOccurrences(of: "'", with: "''") + "'"
-            let comparison = "\(column) = \(value) COLLATE NOCASE"
+            let comparison = field == "scopeKey" ? "\(column) = \(value)" : "\(column) = \(value) COLLATE NOCASE"
             clauses.append(expected.isEmpty ? "(\(column) IS NULL OR \(comparison))" : comparison)
         }
         return clauses.isEmpty ? "1=1" : clauses.map { "(\($0))" }.joined(separator: " AND ")
@@ -268,7 +268,10 @@ public actor LatticeDataProvider {
     private func queryPayload(_ args: [String: Any]) throws -> [String: Any] {
         let name = try model(args); let projection = try fields(args, model: name)
         var results = scopedObjects(name)
-        let predicate = try (args["where"] as? [String: Any]).map { try DynamicQuery.whereSQL($0, schema: schemaByTable[name]!.properties) }
+        let allowScopeKey = readPolicy == nil || (readPolicy?.allows(model: name, field: "scopeKey") ?? false)
+        let predicate = try (args["where"] as? [String: Any]).map {
+            try DynamicQuery.whereSQL($0, schema: schemaByTable[name]!.properties, allowScopeKey: allowScopeKey)
+        }
         if let predicate { results = results.where(predicate) }
         if let sort = args["sort"] as? [Any] {
             guard readPolicy == nil || sort.count <= 16 else { throw ToolError("invalid_arguments", "At most 16 sort fields are allowed.") }
@@ -335,7 +338,10 @@ public actor LatticeDataProvider {
     }
     private func countPayload(_ args: [String: Any]) throws -> [String: Any] {
         let name = try model(args); var results = scopedObjects(name)
-        if let predicate = args["where"] as? [String: Any] { results = results.where(try DynamicQuery.whereSQL(predicate, schema: schemaByTable[name]!.properties)) }
+        let allowScopeKey = readPolicy == nil || (readPolicy?.allows(model: name, field: "scopeKey") ?? false)
+        if let predicate = args["where"] as? [String: Any] {
+            results = results.where(try DynamicQuery.whereSQL(predicate, schema: schemaByTable[name]!.properties, allowScopeKey: allowScopeKey))
+        }
         let count = results.count; try checkQuery()
         return ["model": name, "count": count]
     }

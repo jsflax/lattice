@@ -280,7 +280,7 @@ final class CxxObjectListBackend: ObjectListBackend, @unchecked Sendable {
 
 // MARK: - CxxBackend (wraps swift_lattice_ref)
 
-final class CxxBackend: LatticeBackend, GroupedCountBackend, AuditCursorBackend, MainFileCurrentnessBackend, SyncChannelRetirementBackend, AuditReadFenceBackend, LocalMetadataBackend, AuditedWritesBackend, StoredSchemaVersionBackend, SyncLifecycleBackend, @unchecked Sendable {
+final class CxxBackend: LatticeBackend, GroupedCountBackend, AuditCursorBackend, MainFileCurrentnessBackend, SyncChannelRetirementBackend, AuditReadFenceBackend, LocalMetadataBackend, AuditedWritesBackend, StoredSchemaVersionBackend, SyncLifecycleBackend, ScopedStorageBackend, SyncV2SessionBackend, @unchecked Sendable {
     // The db ops are const forwarders on swift_lattice_ref, so they import
     // non-mutating on both paths and the handle can be a `let`.
     let ref: lattice.swift_lattice_ref
@@ -1037,12 +1037,9 @@ final class CxxBackend: LatticeBackend, GroupedCountBackend, AuditCursorBackend,
             ptr,
             { ctx, errorPtr, len in
                 guard let ctx, let errorPtr else { return }
-                let error = String(
-                    bytesNoCopy: UnsafeMutableRawPointer(mutating: errorPtr),
-                    length: Int(len),
-                    encoding: .utf8,
-                    freeWhenDone: false
-                ) ?? "unknown error"
+                let error = len > 0
+                    ? String(decoding: UnsafeRawBufferPointer(start: errorPtr, count: Int(len)), as: UTF8.self)
+                    : ""
                 Unmanaged<_CxxClosureBox<@Sendable (String) -> Void>>.fromOpaque(ctx).takeUnretainedValue().fn(error)
             },
             { ctx in
@@ -1082,6 +1079,337 @@ final class CxxBackend: LatticeBackend, GroupedCountBackend, AuditCursorBackend,
             { ctx in
                 guard let ctx else { return }
                 Unmanaged<_CxxClosureBox<@Sendable () -> Void>>.fromOpaque(ctx).release()
+            }
+        )
+    }
+
+    // MARK: - ScopedStorageBackend (Epoch 10 / Lattice 4.0)
+
+    func addInScope(_ object: any ObjectBackend, scopeKey: String) throws {
+        guard let cxx = object as? CxxObjectBackend else {
+            preconditionFailure("CxxBackend requires CxxObjectBackend")
+        }
+        var err = lattice.cxx_error()
+        ref.add_in_scope(cxx.ref, std.string(scopeKey), &err)
+        if !err.msg.empty() { throw LatticeError.addFailed(String(err.msg)) }
+    }
+
+    func addPreservingGlobalIdInScope(_ object: any ObjectBackend, globalId: UUID, scopeKey: String) throws {
+        guard let cxx = object as? CxxObjectBackend else {
+            preconditionFailure("CxxBackend requires CxxObjectBackend")
+        }
+        var err = lattice.cxx_error()
+        ref.add_preserving_global_id_in_scope(
+            cxx.ref,
+            std.string(globalId.uuidString),
+            std.string(scopeKey),
+            &err
+        )
+        if !err.msg.empty() { throw LatticeError.addFailed(String(err.msg)) }
+    }
+
+    func addBulkInScope(_ objects: [any ObjectBackend], scopeKey: String) throws {
+        var vec = lattice.DynamicObjectRefPtrVector()
+        for o in objects {
+            guard let cxx = o as? CxxObjectBackend else { preconditionFailure() }
+            lattice.push_dynamic_object_ref(&vec, cxx.ref)
+        }
+        ref.add_bulk_in_scope(&vec, std.string(scopeKey))
+    }
+
+    func evictScope(_ scopeKey: String) throws -> EvictScopeResult {
+        let raw = ref.evict_scope(std.string(scopeKey))
+        if let error = reportQueryFailureIfAny() {
+            throw Lattice.Error.databaseError(error)
+        }
+        return EvictScopeResult(
+            modelRowsDeleted: raw.model_rows_deleted,
+            linkRowsDeleted: raw.link_rows_deleted,
+            unionRowsDeleted: raw.union_rows_deleted,
+            geoListRowsDeleted: raw.geo_list_rows_deleted,
+            vecRowsDeleted: raw.vec_rows_deleted,
+            hlcRowsDeleted: raw.hlc_rows_deleted
+        )
+    }
+
+    func touchScope(_ scopeKey: String) {
+        ref.touch_scope(std.string(scopeKey))
+        reportQueryFailureIfAny()
+    }
+
+    func addScopedTableObserver(
+        scopeKey: String,
+        table: String,
+        _ callback: @escaping @Sendable ([TableChangeEvent]) -> Void
+    ) -> UInt64 {
+        let box = _CxxClosureBox(callback)
+        let ptr = Unmanaged.passRetained(box).toOpaque()
+        return ref.add_scoped_table_observer(
+            std.string(scopeKey),
+            std.string(table),
+            ptr,
+            { ctx, ops, rowIds, gids, count in
+                guard let ctx, count > 0, let ops, let rowIds, let gids else { return }
+                let box = Unmanaged<_CxxClosureBox<@Sendable ([TableChangeEvent]) -> Void>>.fromOpaque(ctx).takeUnretainedValue()
+                var events: [TableChangeEvent] = []
+                events.reserveCapacity(count)
+                for i in 0..<count {
+                    let op = ops[i].map { String(cString: $0) } ?? ""
+                    let gid = gids[i].map { String(cString: $0) } ?? ""
+                    events.append(TableChangeEvent(operation: op, rowId: rowIds[i], globalRowId: gid))
+                }
+                box.fn(events)
+            },
+            { ctx in
+                guard let ctx else { return }
+                Unmanaged<_CxxClosureBox<@Sendable ([TableChangeEvent]) -> Void>>.fromOpaque(ctx).release()
+            }
+        )
+    }
+
+    func removeScopedTableObserver(observerId: UInt64) {
+        ref.remove_scoped_table_observer(observerId)
+    }
+
+    // MARK: - SyncV2SessionBackend (lattice.sync.v2)
+
+    func enableSyncV2(_ configuration: SyncV2Configuration) throws {
+        // Persist initialScopes in `_lattice_scopes` before starting the session so
+        // `enable_sync_v2` folds them directly into its initial `SUBSCRIBE` batch.
+        if !configuration.initialScopes.isEmpty {
+            try subscribeScopes(configuration.initialScopes)
+        }
+        var cxxCfg = lattice.swift_sync_v2_config()
+        cxxCfg.wss_endpoint = std.string(configuration.endpoint.absoluteString)
+        cxxCfg.auth_mode = configuration.auth.mode.rawValue
+        cxxCfg.auth_token = std.string(configuration.auth.token ?? "")
+        cxxCfg.client_id = std.string(configuration.clientId)
+        cxxCfg.actor_hash = configuration.actorHash
+        var digest = CxxByteVector()
+        if !configuration.schemaDigest.isEmpty {
+            digest.reserve(configuration.schemaDigest.count)
+            for byte in configuration.schemaDigest { digest.push_back(byte) }
+        }
+        cxxCfg.schema_digest = digest
+        cxxCfg.pinned_server_certificate_sha256 = std.string(configuration.pinnedServerCertificateSHA256 ?? "")
+        cxxCfg.max_frame_bytes = UInt32(max(0, configuration.maxFrameBytes))
+        cxxCfg.enable_zstd = configuration.enableZstd
+        cxxCfg.enable_intern = configuration.enableIntern
+        cxxCfg.auto_reconnect = configuration.autoReconnect
+
+        let ok = ref.enable_sync_v2(cxxCfg)
+        if let error = reportQueryFailureIfAny() {
+            throw Lattice.Error.databaseError(error)
+        }
+        guard ok else {
+            throw Lattice.Error.databaseError("Failed to enable Sync v2 session")
+        }
+    }
+
+    func disableSyncV2() throws {
+        ref.disable_sync_v2()
+        if let error = reportQueryFailureIfAny() {
+            throw Lattice.Error.databaseError(error)
+        }
+    }
+
+    func syncV2State() -> SyncV2State {
+        SyncV2State(rawValue: ref.sync_v2_state()) ?? .disconnected
+    }
+
+    func isSyncV2Connected() -> Bool {
+        ref.is_sync_v2_connected()
+    }
+
+    func subscribeScopes(_ scopeKeys: [String]) throws {
+        var vec = lattice.StringVector()
+        vec.reserve(scopeKeys.count)
+        for key in scopeKeys { vec.push_back(std.string(key)) }
+        let ok = ref.sync_v2_subscribe(vec)
+        if let error = reportQueryFailureIfAny() {
+            throw Lattice.Error.databaseError(error)
+        }
+        guard ok else {
+            throw Lattice.Error.databaseError("Failed to subscribe Sync v2 scopes")
+        }
+    }
+
+    func unsubscribeScopes(_ scopeKeys: [String]) throws {
+        var vec = lattice.StringVector()
+        vec.reserve(scopeKeys.count)
+        for key in scopeKeys { vec.push_back(std.string(key)) }
+        let ok = ref.sync_v2_unsubscribe(vec)
+        if let error = reportQueryFailureIfAny() {
+            throw Lattice.Error.databaseError(error)
+        }
+        guard ok else {
+            throw Lattice.Error.databaseError("Failed to unsubscribe Sync v2 scopes")
+        }
+    }
+
+    func sendEphemeral(scopeKey: String, streamId: UUID, seq: UInt64, payload: Data) throws {
+        var bytes = CxxByteVector()
+        if !payload.isEmpty {
+            bytes.reserve(payload.count)
+            for byte in payload { bytes.push_back(byte) }
+        }
+        let ok = ref.sync_v2_send_ephemeral(
+            std.string(scopeKey),
+            std.string(streamId.uuidString.lowercased()),
+            seq,
+            bytes
+        )
+        if let error = reportQueryFailureIfAny() {
+            throw Lattice.Error.databaseError(error)
+        }
+        guard ok else {
+            throw Lattice.Error.databaseError("Sync v2 transport is not ready for ephemeral send")
+        }
+    }
+
+    func addEphemeralObserver(_ callback: @escaping @Sendable (EphemeralDelta) -> Void) -> UInt64 {
+        let box = _CxxClosureBox(callback)
+        let ptr = Unmanaged.passRetained(box).toOpaque()
+        return ref.sync_v2_add_ephemeral_observer(
+            ptr,
+            { ctx, scopeKeyPtr, streamIdPtr, seq, payloadPtr, len in
+                guard let ctx, let scopeKeyPtr, let streamIdPtr else { return }
+                let scopeKey = String(cString: scopeKeyPtr)
+                guard let streamId = UUID(uuidString: String(cString: streamIdPtr)) else { return }
+                let data: Data
+                if len > 0, let payloadPtr {
+                    data = Data(bytes: payloadPtr, count: Int(len))
+                } else {
+                    data = Data()
+                }
+                Unmanaged<_CxxClosureBox<@Sendable (EphemeralDelta) -> Void>>
+                    .fromOpaque(ctx).takeUnretainedValue()
+                    .fn(EphemeralDelta(scopeKey: scopeKey, streamId: streamId, seq: seq, payload: data))
+            },
+            { ctx in
+                guard let ctx else { return }
+                Unmanaged<_CxxClosureBox<@Sendable (EphemeralDelta) -> Void>>
+                    .fromOpaque(ctx).release()
+            }
+        )
+    }
+
+    func removeEphemeralObserver(token: UInt64) {
+        ref.sync_v2_remove_ephemeral_observer(token)
+    }
+
+    func refreshSyncV2Auth(mode: SyncV2AuthMode, token: String?) throws {
+        let ok = ref.sync_v2_refresh_auth(mode.rawValue, std.string(token ?? ""))
+        if let error = reportQueryFailureIfAny() {
+            throw Lattice.Error.databaseError(error)
+        }
+        guard ok else {
+            throw Lattice.Error.databaseError("Failed to refresh Sync v2 auth")
+        }
+    }
+
+    func scopeStatus(for scopeKey: String) throws -> ScopeStatus? {
+        let all = try listScopes()
+        return all.first(where: { $0.scopeKey == scopeKey })
+    }
+
+    func listScopes() throws -> [ScopeStatus] {
+        let vec = ref.sync_v2_list_scopes()
+        if let error = reportQueryFailureIfAny() {
+            throw Lattice.Error.databaseError(error)
+        }
+        // Index loop, NOT .map (aarch64 Linux std.vector Collection witness safety).
+        var out: [ScopeStatus] = []
+        let count = Int(vec.size())
+        out.reserveCapacity(count)
+        var i = 0
+        while i < count {
+            let entry = vec[i]
+            out.append(ScopeStatus(
+                scopeKey: String(entry.scope_key),
+                watermarkSeq: entry.watermark_seq,
+                state: ScopeState(rawValue: entry.state) ?? .unsubscribed,
+                lastAccessedAt: entry.last_accessed_at,
+                isPinned: entry.pinned
+            ))
+            i += 1
+        }
+        return out
+    }
+
+    func setScopePinned(_ scopeKey: String, pinned: Bool) throws {
+        let ok = ref.sync_v2_set_scope_pinned(std.string(scopeKey), pinned)
+        if let error = reportQueryFailureIfAny() {
+            throw Lattice.Error.databaseError(error)
+        }
+        guard ok else {
+            throw Lattice.Error.databaseError("Failed to update scope pin state")
+        }
+    }
+
+    func setOnSyncV2StateChange(_ callback: (@Sendable (SyncV2State) -> Void)?) {
+        guard let callback else { ref.sync_v2_set_on_state_change(nil, nil, nil); return }
+        let box = _CxxClosureBox(callback)
+        let ptr = Unmanaged.passRetained(box).toOpaque()
+        ref.sync_v2_set_on_state_change(
+            ptr,
+            { ctx, rawState in
+                guard let ctx else { return }
+                let state = SyncV2State(rawValue: rawState) ?? .disconnected
+                Unmanaged<_CxxClosureBox<@Sendable (SyncV2State) -> Void>>
+                    .fromOpaque(ctx).takeUnretainedValue().fn(state)
+            },
+            { ctx in
+                guard let ctx else { return }
+                Unmanaged<_CxxClosureBox<@Sendable (SyncV2State) -> Void>>
+                    .fromOpaque(ctx).release()
+            }
+        )
+    }
+
+    func setOnSyncV2ScopeState(_ callback: (@Sendable (SyncV2ScopeEvent) -> Void)?) {
+        guard let callback else { ref.sync_v2_set_on_scope_state(nil, nil, nil); return }
+        let box = _CxxClosureBox(callback)
+        let ptr = Unmanaged.passRetained(box).toOpaque()
+        ref.sync_v2_set_on_scope_state(
+            ptr,
+            { ctx, scopeKeyPtr, rawStatus, watermarkSeq, errPtr in
+                guard let ctx, let scopeKeyPtr else { return }
+                let event = SyncV2ScopeEvent(
+                    scopeKey: String(cString: scopeKeyPtr),
+                    status: SyncV2SubStatus(rawValue: rawStatus) ?? .deniedPolicy,
+                    watermarkSeq: watermarkSeq,
+                    errorMessage: errPtr.map { String(cString: $0) } ?? ""
+                )
+                Unmanaged<_CxxClosureBox<@Sendable (SyncV2ScopeEvent) -> Void>>
+                    .fromOpaque(ctx).takeUnretainedValue().fn(event)
+            },
+            { ctx in
+                guard let ctx else { return }
+                Unmanaged<_CxxClosureBox<@Sendable (SyncV2ScopeEvent) -> Void>>
+                    .fromOpaque(ctx).release()
+            }
+        )
+    }
+
+    func setOnSyncV2Error(_ callback: (@Sendable (String) -> Void)?) {
+        guard let callback else { ref.sync_v2_set_on_error(nil, nil, nil); return }
+        let box = _CxxClosureBox(callback)
+        let ptr = Unmanaged.passRetained(box).toOpaque()
+        ref.sync_v2_set_on_error(
+            ptr,
+            { ctx, errorPtr, len in
+                guard let ctx, let errorPtr else { return }
+                let error = len > 0
+                    ? String(decoding: UnsafeRawBufferPointer(start: errorPtr, count: Int(len)), as: UTF8.self)
+                    : ""
+                Unmanaged<_CxxClosureBox<@Sendable (String) -> Void>>
+                    .fromOpaque(ctx).takeUnretainedValue().fn(error)
+            },
+            { ctx in
+                guard let ctx else { return }
+                Unmanaged<_CxxClosureBox<@Sendable (String) -> Void>>
+                    .fromOpaque(ctx).release()
             }
         )
     }

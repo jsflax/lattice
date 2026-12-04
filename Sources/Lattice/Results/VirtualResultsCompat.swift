@@ -24,6 +24,7 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
     internal let boundsConstraint: BoundsConstraint?
     internal let groupByColumn: String?
     internal let distinctByColumn: String?
+    internal let scopeKey: String?
 
     internal var _sortColumn: (name: String, order: SortOrder)? {
         if let ks = sortStatement as? KeyPathSort<Element> {
@@ -45,7 +46,7 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
     }
     #endif
 
-    init(_ lattice: Lattice, modelTypes: [any Model.Type], whereStatement: Query<Bool>? = nil, sortStatement: (any SortComparator)? = nil, boundsConstraint: BoundsConstraint? = nil, groupByColumn: String? = nil, distinctByColumn: String? = nil) {
+    init(_ lattice: Lattice, modelTypes: [any Model.Type], whereStatement: Query<Bool>? = nil, sortStatement: (any SortComparator)? = nil, boundsConstraint: BoundsConstraint? = nil, groupByColumn: String? = nil, distinctByColumn: String? = nil, scopeKey: String? = nil) {
         self._lattice = lattice
         self.modelTypes = modelTypes
         self.whereStatement = whereStatement
@@ -53,17 +54,18 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
         self.boundsConstraint = boundsConstraint
         self.groupByColumn = groupByColumn
         self.distinctByColumn = distinctByColumn
+        self.scopeKey = scopeKey
     }
 
-    convenience init(modelTypes: [any Model.Type], proto: Element.Type, lattice: Lattice) {
-        self.init(lattice, modelTypes: modelTypes)
+    convenience init(modelTypes: [any Model.Type], proto: Element.Type, lattice: Lattice, scopeKey: String? = nil) {
+        self.init(lattice, modelTypes: modelTypes, scopeKey: scopeKey)
     }
 
     // NOTE: matches the pack version's contract — `_addType` RESETS query state.
     // It is only ever called from `_buildVirtualResults` on freshly-constructed
     // results, growing the type list before any refinement.
     public func _addType<Q: Model>(_ type: Q.Type) -> any VirtualResults<Element> {
-        _VirtualResultsCompat<Element>(_lattice, modelTypes: modelTypes + [type])
+        _VirtualResultsCompat<Element>(_lattice, modelTypes: modelTypes + [type], scopeKey: scopeKey)
     }
 
     private var firstType: any Model.Type {
@@ -95,7 +97,8 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
         var objects: [Element] = []
 
         let orderBy: String? = _sortColumn.map { "\($0.name) \($0.order == .forward ? "ASC" : "DESC")" }
-        let cxxResults = _lattice.backend.unionObjects(tables: self.tableNames, where: whereStatement?.predicate, orderBy: orderBy, limit: limit, offset: offset)
+        let rendered = _ScopeSQL.conjoinParameterized(scopeKey: scopeKey, rendered: whereStatement?._parameterizedPredicate())
+        let cxxResults = _lattice.backend.unionObjects(tables: self.tableNames, where: rendered?.sql, orderBy: orderBy, limit: limit, offset: offset, params: rendered?.params ?? [])
 
         for row in cxxResults {
             for type in modelTypes {
@@ -116,32 +119,39 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
                               sortStatement: sortStatement,
                               boundsConstraint: boundsConstraint,
                               groupByColumn: groupByColumn,
-                              distinctByColumn: distinctByColumn)
+                              distinctByColumn: distinctByColumn,
+                              scopeKey: scopeKey)
     }
 
     @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
     public func sortedBy(_ sortDescriptor: SortDescriptor<Element>) -> _VirtualResultsCompat<Element> {
-        _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortDescriptor, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortDescriptor, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func sortedBy<V>(_ keyPath: KeyPath<Element, V>, order: SortOrder = .forward) -> _VirtualResultsCompat<Element> {
-        _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: KeyPathSort<Element>(column: nameForKeyPath(keyPath), order: order), boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: KeyPathSort<Element>(column: nameForKeyPath(keyPath), order: order), boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func group<Key: Hashable>(by keyPath: KeyPath<Element, Key>) -> _VirtualResultsCompat<Element> {
-        _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: nameForKeyPath(keyPath), distinctByColumn: distinctByColumn)
+        _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: nameForKeyPath(keyPath), distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func distinct<Key: Hashable>(by keyPath: KeyPath<Element, Key>) -> _VirtualResultsCompat<Element> {
-        _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: nameForKeyPath(keyPath))
+        _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: boundsConstraint, groupByColumn: groupByColumn, distinctByColumn: nameForKeyPath(keyPath), scopeKey: scopeKey)
     }
 
     public func observe(_ observer: @escaping (CollectionChange) -> Void) -> AnyCancellable {
         var cancellables: [AnyCancellable] = []
         for t in modelTypes {
-            cancellables.append(_lattice.observe(t, where: self.whereStatement) { change in
-                observer(change)
-            })
+            if let scopeKey {
+                cancellables.append(_lattice._observeScoped(t, scopeKey: scopeKey, where: self.whereStatement) { change in
+                    observer(change)
+                })
+            } else {
+                cancellables.append(_lattice.observe(t, where: self.whereStatement) { change in
+                    observer(change)
+                })
+            }
         }
         return AnyCancellable {
             cancellables.forEach { $0.cancel() }
@@ -153,8 +163,11 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
 
     public var endIndex: Int {
         var count = 0
+        let rendered = _ScopeSQL.conjoinParameterized(scopeKey: scopeKey, rendered: whereStatement?._parameterizedPredicate())
         for type in modelTypes {
-            count += Int(_lattice.backend.count(table: type.entityName, where: whereStatement?.predicate))
+            count += Int(_lattice.backend.count(table: type.entityName, where: rendered?.sql,
+                                                groupBy: nil, distinctBy: nil,
+                                                params: rendered?.params ?? []))
         }
         return count
     }
@@ -174,7 +187,7 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
             minLat: minLat, maxLat: maxLat,
             minLon: minLon, maxLon: maxLon
         )
-        return _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+        return _VirtualResultsCompat(_lattice, modelTypes: modelTypes, whereStatement: whereStatement, sortStatement: sortStatement, boundsConstraint: constraint, groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     // MARK: - Virtual proximity / FTS
@@ -194,7 +207,7 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
         return _VirtualNearestResultsCompat<Element>(
             lattice: _lattice, modelTypes: modelTypes, whereStatement: whereStatement,
             sortStatement: _nearestSort(), boundsConstraint: boundsConstraint,
-            proximity: .vector(constraint), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+            proximity: .vector(constraint), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func nearest<G: GeoboundsProperty>(
@@ -213,7 +226,7 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
         return _VirtualNearestResultsCompat<Element>(
             lattice: _lattice, modelTypes: modelTypes, whereStatement: whereStatement,
             sortStatement: _nearestSort(), boundsConstraint: boundsConstraint,
-            proximity: .geo(constraint), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+            proximity: .geo(constraint), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 
     public func matching(
@@ -234,7 +247,7 @@ public final class _VirtualResultsCompat<Element>: VirtualResults, ObservableObj
         return _VirtualNearestResultsCompat<Element>(
             lattice: _lattice, modelTypes: modelTypes, whereStatement: whereStatement,
             sortStatement: _nearestSort(), boundsConstraint: boundsConstraint,
-            proximity: .text(constraint), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn)
+            proximity: .text(constraint), groupByColumn: groupByColumn, distinctByColumn: distinctByColumn, scopeKey: scopeKey)
     }
 }
 // NOTE: `sendableReference` + its thread-safe reference live in

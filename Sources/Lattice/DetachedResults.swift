@@ -55,6 +55,7 @@ public final class DetachedResults<D: Model & Detachable> {
     ///   - areInIncreasingOrder: sort comparator over the detached reprs (e.g. by
     ///     a `createdAt` field read through `DetachedRef`'s dynamic member).
     public init(lattice: Lattice,
+                scopeKey: String? = nil,
                 where predicate: LatticePredicate<D>? = nil,
                 maxDepth: Int = 5,
                 sortedBy areInIncreasingOrder: @escaping (D.DetachedRepr, D.DetachedRepr) -> Bool) {
@@ -66,13 +67,20 @@ public final class DetachedResults<D: Model & Detachable> {
         var cont: AsyncStream<CollectionChange>.Continuation!
         let stream = AsyncStream<CollectionChange>(bufferingPolicy: .unbounded) { cont = $0 }
         self.continuation = cont
-        self.observeToken = lattice.observe(D.self, where: predicate) { [cont] change in
-            cont?.yield(change)
+        if let scopeKey {
+            self.observeToken = lattice._observeScoped(D.self, scopeKey: scopeKey, where: predicate?(Query())) { [cont] change in
+                cont?.yield(change)
+            }
+        } else {
+            self.observeToken = lattice.observe(D.self, where: predicate) { [cont] change in
+                cont?.yield(change)
+            }
         }
 
         // (2) Synchronous initial load on the caller's (main) lattice — avoids an
         //     empty first frame (parity with @LatticeQuery's synchronous fetch).
-        let base = (predicate.map { lattice.objects(D.self).where($0) } ?? lattice.objects(D.self)).snapshot()
+        let baseResults = scopeKey.map { lattice.scoped($0).objects(D.self) } ?? lattice.objects(D.self)
+        let base = (predicate.map { baseResults.where($0) } ?? baseResults).snapshot()
         var initial: [(rowId: Int64, repr: D.DetachedRepr)] = []
         initial.reserveCapacity(base.count)
         for m in base {
@@ -93,10 +101,17 @@ public final class DetachedResults<D: Model & Detachable> {
                 // Invariant: the fetch + detach must NOT run on the main thread (that's the whole point —
                 // a deep detach off a streaming row shouldn't block the UI). Checked in debug + tests.
                 assert(!Thread.isMainThread, "DetachedResults: reads/detach must run off the main thread")
-                guard let update = Self.computeUpdate(change, on: workerLattice, maxDepth: maxDepth) else { continue }
+                guard let update = Self.computeUpdate(change, on: workerLattice, scopeKey: scopeKey, maxDepth: maxDepth) else { continue }
                 await self?.apply(update)
             }
         }
+    }
+
+    public convenience init(scoped: ScopedLattice,
+                            where predicate: LatticePredicate<D>? = nil,
+                            maxDepth: Int = 5,
+                            sortedBy areInIncreasingOrder: @escaping (D.DetachedRepr, D.DetachedRepr) -> Bool) {
+        self.init(lattice: scoped.rootLattice, scopeKey: scoped.scope, where: predicate, maxDepth: maxDepth, sortedBy: areInIncreasingOrder)
     }
 
     deinit {
@@ -122,11 +137,16 @@ public final class DetachedResults<D: Model & Detachable> {
     }
 
     nonisolated private static func computeUpdate(_ change: CollectionChange,
-                                                  on lattice: Lattice, maxDepth: Int) -> RowUpdate? {
+                                                  on lattice: Lattice, scopeKey: String?, maxDepth: Int) -> RowUpdate? {
         switch change {
         case .insert(let rowId), .update(let rowId):
-            guard let model = lattice.object(D.self, primaryKey: rowId) else {
-                return .remove(rowId: rowId)   // row vanished between notification and fetch
+            let model: D? = if let scopeKey {
+                lattice.scoped(scopeKey).object(D.self, primaryKey: rowId)
+            } else {
+                lattice.object(D.self, primaryKey: rowId)
+            }
+            guard let model else {
+                return .remove(rowId: rowId)   // row vanished or left scope between notification and fetch
             }
             var visited: Set<DetachKey> = []
             return .upsert(rowId: rowId, repr: model._detached(remainingDepth: maxDepth, visited: &visited))

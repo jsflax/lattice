@@ -40,24 +40,30 @@ public enum DynamicQuery {
          "$contains", "$hasPrefix", "$hasSuffix", "$in", "$between"]
 
     /// Translate a JSON `where` object into a validated SQL WHERE fragment.
-    /// Filterable fields are primitive, non-geo row columns, plus `id` and `globalId`.
+    /// Filterable fields are primitive, non-geo row columns, plus `id`, `globalId`, and `scopeKey`.
     /// Operands are String, number, Bool or NSNull; $in and $between take arrays
     /// of those scalars. Convert Swift-native values such as UUID to JSON first
     /// (for example, `uuid.uuidString`). Empty $or is false; empty $and is true.
     /// Throws `DynamicQueryError` on other columns, operators or malformed input.
-    public static func whereSQL(_ predicate: [String: Any], schema: [PropertyInfo]) throws -> String {
+    public static func whereSQL(_ predicate: [String: Any],
+                                schema: [PropertyInfo],
+                                allowScopeKey: Bool = true) throws -> String {
+        var systemCols: Set<String> = ["id", "globalId"]
+        if allowScopeKey {
+            systemCols.insert("scopeKey")
+        }
         let allowed = Set(schema.filter { $0.kind == .primitive && !$0.isGeoBounds }.map { $0.name })
-            .union(["id", "globalId"])
+            .union(systemCols)
         var clauses: [String] = []
         for (key, value) in predicate {
             switch key {
-            case "$and": clauses.append(try combine(value, separator: " AND ", schema: schema))
-            case "$or":  clauses.append(try combine(value, separator: " OR ", schema: schema))
+            case "$and": clauses.append(try combine(value, separator: " AND ", schema: schema, allowScopeKey: allowScopeKey))
+            case "$or":  clauses.append(try combine(value, separator: " OR ", schema: schema, allowScopeKey: allowScopeKey))
             case "$not":
                 guard let obj = value as? [String: Any] else {
                     throw DynamicQueryError.malformed("$not expects an object")
                 }
-                clauses.append("NOT (\(try whereSQL(obj, schema: schema)))")
+                clauses.append("NOT (\(try whereSQL(obj, schema: schema, allowScopeKey: allowScopeKey)))")
             default:
                 guard allowed.contains(key) else { throw DynamicQueryError.unknownProperty(key) }
                 let identifier = "\"" + key.replacingOccurrences(of: "\"", with: "\"\"") + "\""
@@ -68,7 +74,17 @@ public enum DynamicQuery {
         return clauses.map { "(\($0))" }.joined(separator: " AND ")
     }
 
-    private static func combine(_ value: Any, separator: String, schema: [PropertyInfo]) throws -> String {
+    /// Translate an optional JSON `where` predicate and conjoin it with a mandatory
+    /// `"scopeKey" = '<escaped>'` predicate.
+    public static func scopedWhereSQL(_ predicate: [String: Any]?,
+                                      scopeKey: String,
+                                      schema: [PropertyInfo]) throws -> String {
+        let userClause = try predicate.map { try whereSQL($0, schema: schema, allowScopeKey: false) }
+        return _ScopeSQL.conjoinLiteral(scopeKey: scopeKey, where: userClause)
+            ?? _ScopeSQL.literalPredicate(scopeKey: scopeKey)
+    }
+
+    private static func combine(_ value: Any, separator: String, schema: [PropertyInfo], allowScopeKey: Bool) throws -> String {
         guard let arr = value as? [Any] else {
             throw DynamicQueryError.malformed("logical operator expects an array of predicates")
         }
@@ -76,7 +92,7 @@ public enum DynamicQuery {
             guard let obj = element as? [String: Any] else {
                 throw DynamicQueryError.malformed("each predicate must be an object")
             }
-            return "(\(try whereSQL(obj, schema: schema)))"
+            return "(\(try whereSQL(obj, schema: schema, allowScopeKey: allowScopeKey)))"
         }
         return parts.isEmpty ? (separator == " OR " ? "0=1" : "1=1") : parts.joined(separator: separator)
     }

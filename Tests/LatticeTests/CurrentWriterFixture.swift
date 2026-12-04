@@ -13,6 +13,6 @@ func registerCurrentWriterForFixtureMutation(_ connection: OpaquePointer?) throw
     let result = sqlite3_create_function_v2(
         connection, "lattice_storage_writer_epoch", 0,
         SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, nil,
-        { context, _, _ in sqlite3_result_int(context, 9) }, nil, nil, nil)
+        { context, _, _ in sqlite3_result_int(context, 10) }, nil, nil, nil)
     guard result == SQLITE_OK else { throw CurrentWriterFixtureError.registration(result) }
 }

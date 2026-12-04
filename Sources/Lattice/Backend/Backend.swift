@@ -365,6 +365,42 @@ public protocol AuditedWritesBackend: LatticeBackend {
     func prepareForAuditedWrites() throws -> Bool
 }
 
+/// Optional Storage Epoch 10 scoped-storage capability (`ScopedLattice`, `evict(scopeKey:)`).
+public protocol ScopedStorageBackend: LatticeBackend {
+    func addInScope(_ object: any ObjectBackend, scopeKey: String) throws
+    func addPreservingGlobalIdInScope(_ object: any ObjectBackend, globalId: UUID, scopeKey: String) throws
+    func addBulkInScope(_ objects: [any ObjectBackend], scopeKey: String) throws
+    func evictScope(_ scopeKey: String) throws -> EvictScopeResult
+    func touchScope(_ scopeKey: String)
+    func addScopedTableObserver(
+        scopeKey: String,
+        table: String,
+        _ callback: @escaping @Sendable ([TableChangeEvent]) -> Void
+    ) -> UInt64
+    func removeScopedTableObserver(observerId: UInt64)
+}
+
+/// Optional binary Sync v2 (`lattice.sync.v2`) client session capability bridging
+/// directly to `LatticeCore 4.0.0`'s `synchronizer_v2`.
+public protocol SyncV2SessionBackend: LatticeBackend {
+    func enableSyncV2(_ configuration: SyncV2Configuration) throws
+    func disableSyncV2() throws
+    func syncV2State() -> SyncV2State
+    func isSyncV2Connected() -> Bool
+    func subscribeScopes(_ scopeKeys: [String]) throws
+    func unsubscribeScopes(_ scopeKeys: [String]) throws
+    func sendEphemeral(scopeKey: String, streamId: UUID, seq: UInt64, payload: Data) throws
+    func addEphemeralObserver(_ callback: @escaping @Sendable (EphemeralDelta) -> Void) -> UInt64
+    func removeEphemeralObserver(token: UInt64)
+    func refreshSyncV2Auth(mode: SyncV2AuthMode, token: String?) throws
+    func scopeStatus(for scopeKey: String) throws -> ScopeStatus?
+    func listScopes() throws -> [ScopeStatus]
+    func setScopePinned(_ scopeKey: String, pinned: Bool) throws
+    func setOnSyncV2StateChange(_ callback: (@Sendable (SyncV2State) -> Void)?)
+    func setOnSyncV2ScopeState(_ callback: (@Sendable (SyncV2ScopeEvent) -> Void)?)
+    func setOnSyncV2Error(_ callback: (@Sendable (String) -> Void)?)
+}
+
 /// Neutral database-level surface. All members are per-query / per-snapshot, so
 /// array-of-existential returns (allocating once per snapshot) match today's
 /// vector-hydration cost. Class-bound for `final class` + `@inlinable`

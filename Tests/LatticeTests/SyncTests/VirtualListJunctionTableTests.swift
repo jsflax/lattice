@@ -76,7 +76,7 @@ class VirtualListJunctionTableTests: BaseTest {
         Lattice.setLogFile(testTemporaryDirectory.appending(path: "vtests-lattice.log"))
         Lattice.setLogLevel(.debug)
         // --- Lattice A: create objects and append to VirtualList ---
-        let latticeA = try testLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
+        let latticeA = try testFullAuditLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
 
         let person = TestPersonWithPets()
         person.label = "Alice"
@@ -110,7 +110,7 @@ class VirtualListJunctionTableTests: BaseTest {
         #expect(!junctionEvents.isEmpty, "Should have junction table events for VirtualList append")
 
         // --- Lattice B: fresh instance, same schema, no local writes ---
-        let latticeB = try testLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
+        let latticeB = try testFullAuditLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
 
         // Encode events as ServerSentEvent (the wire format)
         let data = try JSONEncoder().encode(ServerSentEvent.auditLog(Array(events)))
@@ -143,7 +143,7 @@ class VirtualListJunctionTableTests: BaseTest {
     /// table events, the forward never happens and downstream clients lose data.
     @Test func test_relayReceiveBeforeForwardPattern() async throws {
         // --- Source Lattice: creates data ---
-        let source = try testLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
+        let source = try testFullAuditLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
 
         let person = TestPersonWithPets()
         person.label = "RelayTest"
@@ -167,7 +167,7 @@ class VirtualListJunctionTableTests: BaseTest {
         let data = try JSONEncoder().encode(ServerSentEvent.auditLog(Array(events)))
 
         // --- Relay Lattice: same schema, mimics SyncRelay ---
-        let relay = try testLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
+        let relay = try testFullAuditLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
 
         // Mimic SyncRelay.handleBinaryFrame: receive FIRST, then forward
         var forwardedData: Data?
@@ -183,7 +183,7 @@ class VirtualListJunctionTableTests: BaseTest {
         #expect(forwardedData != nil, "Relay must successfully receive so it can forward")
 
         // --- Downstream Lattice: receives forwarded data ---
-        let downstream = try testLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
+        let downstream = try testFullAuditLattice(TestDog.self, TestCat.self, TestPersonWithPets.self)
         _ = try downstream.receive(forwardedData!)
 
         let syncedPerson = downstream.objects(TestPersonWithPets.self).first!

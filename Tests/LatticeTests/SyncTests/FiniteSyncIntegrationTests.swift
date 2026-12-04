@@ -97,6 +97,7 @@ final class FiniteRelayHarness: @unchecked Sendable {
         let channel = channelID
         self.handle = Lattice.configureSyncRelay(
             on: app.routes, path: ["sync"], for: schema, storageURL: storage,
+            storeConfiguration: { .init(fileURL: $0, localHistory: .fullAuditLog) },
             channelExtractor: { request in
                 guard request.headers.first(name: "Authorization") == "Bearer finite-test-token" else {
                     throw Abort(.unauthorized)
@@ -129,7 +130,7 @@ final class FiniteRelayHarness: @unchecked Sendable {
     }
 
     func coWriter() throws -> Lattice {
-        try Lattice(isolation: nil, SimpleSyncObject.self, configuration: .init(fileURL: channelFile))
+        try Lattice(isolation: nil, SimpleSyncObject.self, configuration: .init(fileURL: channelFile, localHistory: .fullAuditLog))
     }
 
     func shutdown() async throws {
@@ -275,7 +276,7 @@ private actor FiniteSyncIntegrationDriver {
                                  "Even raw payloads require more than one encoded frame")
             do {
                 let donor = try Lattice(FiniteAssetPayload.self,
-                    configuration: .init(fileURL: harness.channelFile))
+                    configuration: .init(fileURL: harness.channelFile, localHistory: .fullAuditLog))
                 defer { donor.close() }
                 try donor.withTransaction {
                     for ordinal in 0..<count {

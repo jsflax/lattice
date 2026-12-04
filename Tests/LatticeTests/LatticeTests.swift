@@ -211,6 +211,16 @@ class BaseTest {
         print("Lattice path: \(path)")
         return try Lattice(repeat each types, configuration: .init(fileURL: path, migration: migration))
     }
+
+    func testFullAuditLattice<each M: Model>(isolation: isolated (any Actor)? = #isolation,
+                                             path: String? = nil,
+                                             _ types: repeat (each M).Type,
+                                             migration: [Int: Migration]? = nil) throws -> Lattice {
+        let path = testTemporaryDirectory.appending(path: path ?? "\(String.random(length: 32)).sqlite")
+        paths.append(path)
+        print("Lattice path: \(path)")
+        return try Lattice(repeat each types, configuration: .init(fileURL: path, migration: migration, localHistory: .fullAuditLog))
+    }
 }
 
 @Suite("Lattice Tests")
