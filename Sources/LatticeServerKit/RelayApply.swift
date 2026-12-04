@@ -119,6 +119,9 @@ public enum SyncRelayApplyPolicy: Sendable {
         if !configuration.busyTimeoutMsWasCustomized {
             configuration.busyTimeoutMs = busyTimeoutMs
         }
+        if !configuration.localHistoryWasCustomized {
+            configuration.localHistory = .fullAuditLog
+        }
         return configuration
     }
 }

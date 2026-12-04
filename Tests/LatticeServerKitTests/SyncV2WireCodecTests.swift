@@ -402,7 +402,8 @@ final class SyncV2WireCodecTests: XCTestCase {
             }
         }
 
-        // Forced zstd on incompressible frame whose compressed form would exceed maxFrameBytes falls back cleanly
+        // Forced zstd whose compressed output exceeds maxFrameBytes throws frameTooLarge,
+        // while automatic compression on an expanding frame falls back cleanly to uncompressed.
         struct ExpandingCompressor: WireV2Compressor {
             func compress(_ data: Data) throws -> Data { data + Data(repeating: 0xEE, count: 64) }
             func decompress(_ data: Data, maxOutputBytes: Int) throws -> Data {
@@ -410,26 +411,46 @@ final class SyncV2WireCodecTests: XCTestCase {
             }
         }
         let tightCodec = WireV2Codec(compressor: ExpandingCompressor(), compressionThreshold: 0, maxFrameBytes: 32)
-        let tightFrame = WireV2Frame(flags: [.schemaInterned, .zstdCompressed], requestId: 1, payload: .ping(clientTimeMs: 42))
-        let tightEncoded = try tightCodec.encodeFrame(tightFrame)
-        XCTAssertEqual(tightEncoded.count, 12, "Must fall back to uncompressed when compressed framing would exceed maxFrameBytes")
-        XCTAssertEqual(tightEncoded[1] & 0x01, 0)
-        XCTAssertEqual(try tightCodec.decodeFrame(tightEncoded).payload, tightFrame.payload)
+        let forcedTightFrame = WireV2Frame(flags: [.schemaInterned, .zstdCompressed], requestId: 1, payload: .ping(clientTimeMs: 42))
+        XCTAssertThrowsError(try tightCodec.encodeFrame(forcedTightFrame)) { err in
+            guard case .frameTooLarge = err as? WireV2Error else {
+                return XCTFail("Expected frameTooLarge on expanding forced-compressed frame, got \(err)")
+            }
+        }
+        let autoTightFrame = WireV2Frame(flags: [.schemaInterned], requestId: 1, payload: .ping(clientTimeMs: 42))
+        let autoTightEncoded = try tightCodec.encodeFrame(autoTightFrame)
+        XCTAssertEqual(autoTightEncoded.count, 12, "Auto-compression must fall back to uncompressed when compressed framing expands")
+        XCTAssertEqual(autoTightEncoded[1] & 0x01, 0)
+        XCTAssertEqual(try tightCodec.decodeFrame(autoTightEncoded).payload, autoTightFrame.payload)
     }
 
     // MARK: - HLC, FractionalIndex, CatchUpGateEvaluator & WritePolicyV2
 
     func testHLCBit63ClampAndSkewRejection() throws {
         let clock = HLCClock(actorId: "srv", maxFutureDriftMs: 300_000, wallClockMs: { 1_000_000 })
-        // Bit-63-corrupted HLC must trigger excess drift (never wrap to 0)
+        // Bit-63-corrupted HLC must be rejected with invalidHighBitSet (never wrap to 0)
         let corrupted = HLC(rawValue: 0x8000_0000_0000_0001)
-        XCTAssertThrowsError(try clock.observeRemote(corrupted, rejectOnExcessDrift: true)) { err in
+        XCTAssertTrue(corrupted.hasHighBitSet)
+        XCTAssertThrowsError(try clock.validateRemote(corrupted, rejectOnExcessDrift: false)) { err in
+            XCTAssertEqual(err as? HLCError, .invalidHighBitSet(rawValue: corrupted.rawValue))
+        }
+        XCTAssertThrowsError(try clock.observeRemote(corrupted, rejectOnExcessDrift: false)) { err in
+            XCTAssertEqual(err as? HLCError, .invalidHighBitSet(rawValue: corrupted.rawValue))
+        }
+        // Excessive future drift rejects under rejectOnExcessDrift: true and clamps under false
+        let farFuture = HLC(physicalMs: 1_900_000, logical: 7)
+        XCTAssertFalse(farFuture.hasHighBitSet)
+        XCTAssertThrowsError(try clock.validateRemote(farFuture, rejectOnExcessDrift: true)) { err in
             guard case .clockSkewExceeded = err as? HLCError else {
                 return XCTFail("Expected clockSkewExceeded, got \(err)")
             }
         }
-        // Clamping mode clamps to now + 300_000
-        let clamped = try clock.observeRemote(corrupted, rejectOnExcessDrift: false)
+        XCTAssertThrowsError(try clock.observeRemote(farFuture, rejectOnExcessDrift: true)) { err in
+            guard case .clockSkewExceeded = err as? HLCError else {
+                return XCTFail("Expected clockSkewExceeded, got \(err)")
+            }
+        }
+        let clamped = try clock.observeRemote(farFuture, rejectOnExcessDrift: false)
         XCTAssertEqual(clamped.physicalMs, 1_300_000)
         XCTAssertEqual(clamped.logical, 1)
     }

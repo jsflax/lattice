@@ -40,6 +40,11 @@ public struct HLC: RawRepresentable, Sendable, Hashable, Comparable, Codable, Cu
         Int64(bitPattern: rawValue)
     }
 
+    /// True if bit 63 is set (invalid for signed 64-bit SQL `BIGINT`/`INTEGER` parity).
+    public var hasHighBitSet: Bool {
+        (rawValue & (UInt64(1) << 63)) != 0
+    }
+
     public static func < (lhs: HLC, rhs: HLC) -> Bool {
         lhs.rawValue < rhs.rawValue
     }
@@ -75,12 +80,15 @@ public struct HLCStamp: Sendable, Hashable, Comparable, Codable, CustomStringCon
 
 public enum HLCError: Error, Sendable, Equatable, CustomStringConvertible {
     case clockSkewExceeded(remoteMs: UInt64, localMs: UInt64, maxDriftMs: UInt64)
+    case invalidHighBitSet(rawValue: UInt64)
     case invalidColumnHLCBufferLength(Int)
 
     public var description: String {
         switch self {
         case .clockSkewExceeded(let remoteMs, let localMs, let maxDriftMs):
             return "Remote HLC physical time \(remoteMs)ms exceeds local time \(localMs)ms by more than \(maxDriftMs)ms"
+        case .invalidHighBitSet(let rawValue):
+            return "Remote HLC rawValue 0x\(String(rawValue, radix: 16)) has bit 63 set (must be < 2^63 for signed SQL parity)"
         case .invalidColumnHLCBufferLength(let length):
             return "Invalid _col_hlcs buffer length \(length): must be a multiple of \(ColumnHLCVector.slotByteWidth)"
         }
@@ -171,13 +179,38 @@ public final class HLCClock: Sendable {
         }
     }
 
-    /// Advances the local clock after observing a remote HLC, enforcing the future-drift clamp.
+    /// Validates a remote HLC against bit-63 and future-drift limits without advancing local clock state.
+    public func validateRemote(
+        _ remote: HLC,
+        nowMs: UInt64? = nil,
+        rejectOnExcessDrift: Bool = true
+    ) throws {
+        if remote.hasHighBitSet {
+            throw HLCError.invalidHighBitSet(rawValue: remote.rawValue)
+        }
+        if rejectOnExcessDrift {
+            let now = min(nowMs ?? wallClockMs(), HLC.maxPhysicalMs)
+            let maxAllowedMs = min(now &+ maxFutureDriftMs, HLC.maxPhysicalMs)
+            if remote.physicalMs > maxAllowedMs {
+                throw HLCError.clockSkewExceeded(
+                    remoteMs: remote.physicalMs,
+                    localMs: now,
+                    maxDriftMs: maxFutureDriftMs
+                )
+            }
+        }
+    }
+
+    /// Advances the local clock after observing a remote HLC, enforcing bit-63 and future-drift limits.
     @discardableResult
     public func observeRemote(
         _ remote: HLC,
         nowMs: UInt64? = nil,
         rejectOnExcessDrift: Bool = false
     ) throws -> HLC {
+        if remote.hasHighBitSet {
+            throw HLCError.invalidHighBitSet(rawValue: remote.rawValue)
+        }
         let now = min(nowMs ?? wallClockMs(), HLC.maxPhysicalMs)
         let maxAllowedMs = min(now &+ maxFutureDriftMs, HLC.maxPhysicalMs)
 
