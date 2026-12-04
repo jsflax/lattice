@@ -168,6 +168,16 @@ let package = Package(
             name: "LatticeServerKit",
             dependencies: [
                 "Lattice",
+                "CLatticeDiagnosticsSQLite",
+                .product(name: "Vapor", package: "vapor"),
+            ],
+            swiftSettings: [.interoperabilityMode(.Cxx)]),
+        .testTarget(
+            name: "LatticeServerKitTests",
+            dependencies: [
+                "LatticeServerKit",
+                "Lattice",
+                "CLatticeDiagnosticsSQLite",
                 .product(name: "Vapor", package: "vapor"),
             ],
             swiftSettings: [.interoperabilityMode(.Cxx)]),
