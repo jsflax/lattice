@@ -179,10 +179,12 @@ internal final class NIOWebsocketClient: @unchecked Sendable {
             let shouldNotify = self.withState { () -> Bool in
                 guard self.generation == attempt else { return false }
                 self.currentState = .closed
+                self.ws = nil
                 return true
             }
             if shouldNotify {
                 self.triggerError(error.localizedDescription)
+                self.triggerClose(code: 1006, reason: error.localizedDescription)
             }
         }
     }

@@ -448,14 +448,23 @@ public struct Lattice {
         }
 
         private func handleError(for candidate: URLSession, _ error: String) {
-            let failed = withState { () -> Bool in
-                guard acceptsCallbacks && session === candidate else { return false }
+            let outcome: (closeCode: Int, closeReason: String)? = withState { () -> (Int, String)? in
+                guard acceptsCallbacks && session === candidate else { return nil }
+                let task = webSocketTask
                 acceptsCallbacks = false
                 currentState = .closed
-                return true
+                webSocketTask = nil
+                let rawCode = task?.closeCode ?? .invalid
+                let code = rawCode == .invalid ? 1006 : rawCode.rawValue
+                let reason = task?.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? error
+                return (code, reason)
             }
-            if failed {
+            if let outcome {
                 triggerError(error)
+                // Darwin URLSessionWebSocketTask often fails an in-flight receive() with
+                // ENOTCONN before didCloseWith fires. Since acceptsCallbacks is now false,
+                // didCloseWith will be suppressed, so emit the terminal close here too.
+                triggerClose(code: outcome.closeCode, reason: outcome.closeReason)
             }
         }
 

@@ -418,4 +418,96 @@ final class SyncV2ClientTests: BaseTest {
             throw error
         }
     }
+
+    @Test func serverInitiatedPolicyViolationCloseTransitionsToDisconnected() async throws {
+        let env = Environment(name: "testing", arguments: ["vapor"])
+        let app = try await Application.make(env)
+        app.http.server.configuration.hostname = "127.0.0.1"
+        app.http.server.configuration.port = 0
+        app.http.server.configuration.shutdownTimeout = .seconds(2)
+
+        final class SocketBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ws: WebSocket?
+            func set(_ socket: WebSocket) { lock.lock(); defer { lock.unlock() }; ws = socket }
+            func closePolicyViolation() {
+                lock.lock(); let socket = ws; lock.unlock()
+                _ = socket?.close(code: .policyViolation)
+            }
+        }
+        let socketBox = SocketBox()
+
+        app.webSocket(
+            "sync", "v2",
+            maxFrameSize: .init(integerLiteral: 4 * 1024 * 1024),
+            shouldUpgrade: { req in
+                var responseHeaders = HTTPHeaders()
+                if let offered = req.headers.first(name: "Sec-WebSocket-Protocol"),
+                   offered.contains("lattice.sync.v2") {
+                    responseHeaders.add(name: "Sec-WebSocket-Protocol", value: "lattice.sync.v2")
+                }
+                return req.eventLoop.makeSucceededFuture(responseHeaders)
+            },
+            onUpgrade: { _, ws in
+                socketBox.set(ws)
+                ws.onBinary { ws, byteBuffer in
+                    var bb = byteBuffer
+                    guard let raw = bb.readBytes(length: bb.readableBytes), raw.count >= 4, raw[0] == 0x4C else {
+                        return
+                    }
+                    if raw[2] == 0x01 { // HELLO -> HELLO_ACK
+                        ws.send(MockWireV2.encodeHelloAck(reqId: raw[3]))
+                    }
+                }
+            }
+        )
+
+        do {
+            try await app.startup()
+            let port = try #require(app.http.server.shared.localAddress?.port)
+            let url = testTemporaryDirectory.appending(path: "v2_ws_close_\(UUID().uuidString).sqlite")
+            defer { try? Lattice.delete(for: .init(fileURL: url)) }
+
+            let lattice = try Lattice(V2SyncItem.self, configuration: .init(fileURL: url))
+            defer {
+                try? lattice.disableSyncV2()
+                lattice.close()
+            }
+
+            let collector = ClientEventCollector()
+            lattice.onSyncV2StateChange { collector.recordState($0) }
+
+            let endpoint = try #require(URL(string: "ws://127.0.0.1:\(port)/sync/v2"))
+            try lattice.enableSyncV2(SyncV2Configuration(
+                endpoint: endpoint,
+                auth: .bearer("close-test-token"),
+                clientId: "swift-close-client"
+            ))
+
+            let readyDeadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < readyDeadline {
+                if lattice.isSyncV2Connected && lattice.syncV2State == .ready { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(lattice.isSyncV2Connected == true)
+            #expect(lattice.syncV2State == .ready)
+
+            // Server closes socket with 1008 Policy Violation (exercises Darwin ENOTCONN-before-didCloseWith)
+            socketBox.closePolicyViolation()
+
+            let closeDeadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < closeDeadline {
+                if !lattice.isSyncV2Connected && lattice.syncV2State == .disconnected { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(lattice.isSyncV2Connected == false)
+            #expect(lattice.syncV2State == .disconnected)
+            #expect(collector.snapshotStates().contains(.disconnected))
+
+            try await app.asyncShutdown()
+        } catch {
+            try? await app.asyncShutdown()
+            throw error
+        }
+    }
 }
