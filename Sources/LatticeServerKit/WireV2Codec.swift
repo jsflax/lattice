@@ -482,7 +482,8 @@ public struct WireV2Codec: Sendable {
             var framed = ByteWriter()
             framed.writeVarint(UInt64(uncompressed.count))
             framed.data.append(compressed)
-            if flags.contains(.zstdCompressed) || framed.data.count < uncompressed.count {
+            let compressedFitsLimit = (Self.headerSize + framed.data.count) <= maxFrameBytes
+            if compressedFitsLimit && (flags.contains(.zstdCompressed) || framed.data.count < uncompressed.count) {
                 flags.insert(.zstdCompressed)
                 wireBody = framed.data
             } else {

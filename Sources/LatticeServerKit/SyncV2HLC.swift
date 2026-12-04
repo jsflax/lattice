@@ -428,14 +428,35 @@ public enum FractionalIndex {
         return map
     }()
 
+    /// Returns `true` iff `key` is non-empty, contains only base-62 ASCII characters, and does not end in `'0'`.
+    public static func isValidKey(_ key: String) -> Bool {
+        guard !key.isEmpty else { return false }
+        let bytes = Array(key.utf8)
+        guard bytes.last != alphabet[0] else { return false }
+        return bytes.allSatisfy { indexMap[$0] != nil }
+    }
+
     /// Computes a lexicographically strictly intermediate key `k` such that `a < k < b`
-    /// under byte-wise ASCII ordering.
+    /// under byte-wise ASCII ordering. Both non-empty bounds must be valid canonical keys
+    /// (in particular, never ending in `'0'`, matching `LatticeCore`'s `hlc.hpp`).
     public static func between(_ a: String?, _ b: String?) -> String {
         let lhs = Array((a ?? "").utf8)
         let rhs = Array((b ?? "").utf8)
         let minIdx = 0
         let maxIdx = alphabet.count
 
+        if !lhs.isEmpty {
+            precondition(
+                lhs.last != alphabet[0],
+                "FractionalIndex.between requires lower bound not to end in '0' (got \(a ?? ""))"
+            )
+        }
+        if !rhs.isEmpty {
+            precondition(
+                rhs.last != alphabet[0],
+                "FractionalIndex.between requires upper bound not to end in '0' (got \(b ?? ""))"
+            )
+        }
         if !lhs.isEmpty && !rhs.isEmpty {
             precondition(
                 lhs.lexicographicallyPrecedes(rhs),

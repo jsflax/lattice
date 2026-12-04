@@ -884,4 +884,258 @@ final class SyncV2RouterE2ETests: XCTestCase {
             throw error
         }
     }
+
+    func testAuditE2E_PreHelloPingClosedAndCrossScopeStealCASOracleBlockedOverWS() async throws {
+        let tenant = UUID()
+        let attacker = UUID()
+        let manifest = makeManifest()
+        let backend = try SQLiteSyncV2Backend(path: ":memory:", manifest: manifest)
+
+        // Seed a confidential row in room:secret directly in backend
+        let victimRowId = UUID()
+        let hSeed = HLC(physicalMs: HLCClock.systemUnixMs())
+        _ = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 1, scopeKey: "room:secret", txHLC: hSeed, originActor: 1,
+            instructions: [
+                .insertObject(tableId: 1, globalId: victimRowId, hlc: hSeed, actorHash: 1, columns: [
+                    WireV2ColumnUpdate(colId: 1, value: .string("CONFIDENTIAL"), colHLC: hSeed, actorHash: 1),
+                    WireV2ColumnUpdate(colId: 2, value: .int64(42), colHLC: hSeed, actorHash: 1),
+                ])
+            ]
+        ))
+
+        let authenticator = ClosureSyncV2Authenticator { hello, _ in
+            SyncV2Principal(tenantId: tenant, userId: attacker, sessionId: hello.clientId)
+        }
+        let authorizer = ClosureScopeAuthorizer { _, scopeKey in
+            scopeKey == "room:attacker"
+                ? .allow(.readWrite)
+                : .deny(status: .deniedAuth, message: "access denied")
+        }
+
+        do {
+            try await withRunningApp(
+                configure: { app in
+                    app.configureSyncV2Relay(
+                        path: ["sync", "v2"],
+                        backend: backend,
+                        authenticator: authenticator,
+                        authorizer: authorizer
+                    )
+                },
+                body: { app, port in
+                    // 1. Pre-HELLO PING MUST close with .policyViolation (never reply PONG or tick server clock)
+                    let unauthClient = try await connectClient(port: port, eventLoopGroup: app.eventLoopGroup)
+                    try await unauthClient.send(WireV2Frame(requestId: 1, payload: .ping(clientTimeMs: 123)))
+                    let closeCode = try await unauthClient.waitForClose()
+                    XCTAssertEqual(closeCode, .policyViolation)
+                    await unauthClient.close()
+
+                    // 2. Authenticated attacker with .readWrite ONLY on room:attacker tries cross-scope steal,
+                    //    update, erase, and CAS read oracle against victimRowId in room:secret!
+                    let client = try await connectClient(port: port, eventLoopGroup: app.eventLoopGroup)
+                    do {
+                        let hNow = HLC(physicalMs: HLCClock.systemUnixMs())
+                        try await client.send(WireV2Frame(
+                            requestId: 1,
+                            payload: .hello(
+                                authMode: .bearer, token: "att", clientId: "att-1", actorHash: 9,
+                                schemaDigest: Data(), clientHLC: hNow, capabilities: [.intern], clientVersion: "4.0"
+                            )
+                        ))
+                        _ = try await client.nextFrame() // HELLO_ACK
+
+                        // Cross-scope steal (colId 0 -> room:attacker)
+                        try await client.send(WireV2Frame(
+                            requestId: 2,
+                            payload: .uploadTx(
+                                txId: 10, scopeKey: "room:attacker", txHLC: hNow, originActor: 9,
+                                instructions: [
+                                    .updateColumns(tableId: 1, globalId: victimRowId, columns: [
+                                        WireV2ColumnUpdate(colId: 0, value: .string("room:attacker"), colHLC: hNow, actorHash: 9)
+                                    ])
+                                ]
+                            )
+                        ))
+                        let nackSteal = try await client.nextFrame()
+                        guard case .nack(10, "room:attacker", .policy, _, 0) = nackSteal.payload else {
+                            XCTFail("Expected NACK(.policy) blocking cross-scope steal over WS, got \(nackSteal)")
+                            await client.close(); return
+                        }
+
+                        // Cross-scope erase
+                        try await client.send(WireV2Frame(
+                            requestId: 3,
+                            payload: .uploadTx(
+                                txId: 11, scopeKey: "room:attacker", txHLC: hNow, originActor: 9,
+                                instructions: [.eraseObject(tableId: 1, globalId: victimRowId, deletedHLC: hNow, actorHash: 9)]
+                            )
+                        ))
+                        let nackErase = try await client.nextFrame()
+                        guard case .nack(11, "room:attacker", .policy, _, 0) = nackErase.payload else {
+                            XCTFail("Expected NACK(.policy) blocking cross-scope erase over WS, got \(nackErase)")
+                            await client.close(); return
+                        }
+
+                        // Cross-scope CAS read oracle probe (matching exact value 42 MUST still return casConflict!)
+                        try await client.send(WireV2Frame(
+                            requestId: 4,
+                            payload: .uploadTx(
+                                txId: 12, scopeKey: "room:attacker", txHLC: hNow, originActor: 9,
+                                instructions: [.assertCondition(tableId: 1, globalId: victimRowId, colId: 2, expectedValue: .int64(42))]
+                            )
+                        ))
+                        let nackOracle = try await client.nextFrame()
+                        guard case .nack(12, "room:attacker", .casConflict, _, 0) = nackOracle.payload else {
+                            XCTFail("Expected NACK(.casConflict) blocking CAS oracle over WS, got \(nackOracle)")
+                            await client.close(); return
+                        }
+
+                        // Confirm victim row in room:secret is 100% untouched!
+                        let secretSnap = try await backend.subscribeOrCatchUp(
+                            SyncV2SubscribeRequest(tenantId: tenant, scopeKey: "room:secret", clientSeq: 0)
+                        )
+                        guard case .snapshotBootstrap(let snap) = secretSnap,
+                              snap.chunks.flatMap({ $0 }).count == 1 else {
+                            XCTFail("Victim row in room:secret must remain intact")
+                            await client.close(); return
+                        }
+
+                        await client.close()
+                    } catch {
+                        await client.close()
+                        throw error
+                    }
+                }
+            )
+            await backend.close()
+        } catch {
+            await backend.close()
+            throw error
+        }
+    }
+
+    func testAuditE2E_MultiScopeSubscribeMidBatchRevocationPreventsBootstrapLeak() async throws {
+        let tenant = UUID()
+        let user = UUID()
+        let manifest = makeManifest()
+        let backend = try SQLiteSyncV2Backend(path: ":memory:", manifest: manifest)
+
+        let hSeed = HLC(physicalMs: HLCClock.systemUnixMs())
+        _ = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 1, scopeKey: "room:first", txHLC: hSeed, originActor: 1,
+            instructions: [
+                .insertObject(tableId: 1, globalId: UUID(), hlc: hSeed, actorHash: 1, columns: [
+                    WireV2ColumnUpdate(colId: 1, value: .string("First"), colHLC: hSeed, actorHash: 1)
+                ])
+            ]
+        ))
+        _ = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 2, scopeKey: "room:second", txHLC: hSeed, originActor: 1,
+            instructions: [
+                .insertObject(tableId: 1, globalId: UUID(), hlc: hSeed, actorHash: 1, columns: [
+                    WireV2ColumnUpdate(colId: 1, value: .string("Second-Should-Not-Leak"), colHLC: hSeed, actorHash: 1)
+                ])
+            ]
+        ))
+
+        let authenticator = ClosureSyncV2Authenticator { hello, _ in
+            SyncV2Principal(tenantId: tenant, userId: user, sessionId: hello.clientId)
+        }
+        var relayHandle: SyncV2RelayHandle!
+        do {
+            try await withRunningApp(
+                configure: { app in
+                    relayHandle = app.configureSyncV2Relay(
+                        path: ["sync", "v2"],
+                        backend: backend,
+                        authenticator: authenticator
+                    )
+                },
+                body: { app, port in
+                    let handle = relayHandle!
+                    _syncV2BeforeSubscribeDeliveryForTesting.withLockedValue { slot in
+                        slot = { scopeKey in
+                            // Revoke room:second right as room:first begins streaming!
+                            if scopeKey == "room:first" {
+                                await handle.revokeScope(
+                                    tenantId: tenant,
+                                    userId: user,
+                                    scopeKey: "room:second",
+                                    reason: .accessRevoked,
+                                    message: "revoked mid-batch"
+                                )
+                            }
+                        }
+                    }
+                    defer { _syncV2BeforeSubscribeDeliveryForTesting.withLockedValue { $0 = nil } }
+
+                    let client = try await connectClient(port: port, eventLoopGroup: app.eventLoopGroup)
+                    do {
+                        try await client.send(WireV2Frame(
+                            requestId: 1,
+                            payload: .hello(
+                                authMode: .bearer, token: "ok", clientId: "c", actorHash: 1,
+                                schemaDigest: Data(), clientHLC: hSeed, capabilities: [.intern], clientVersion: "4.0"
+                            )
+                        ))
+                        _ = try await client.nextFrame() // HELLO_ACK
+
+                        try await client.send(WireV2Frame(
+                            requestId: 2,
+                            payload: .subscribe(scopes: [
+                                WireV2ScopeCursor(scopeKey: "room:first", clientSeq: 0),
+                                WireV2ScopeCursor(scopeKey: "room:second", clientSeq: 0),
+                            ])
+                        ))
+
+                        // Barrier PING guarantees all frames from SUBSCRIBE have been emitted before PONG!
+                        try await client.send(WireV2Frame(requestId: 3, payload: .ping(clientTimeMs: 777)))
+
+                        var frames: [WireV2Payload] = []
+                        while true {
+                            let f = try await client.nextFrame()
+                            if case .pong(777, _, _) = f.payload { break }
+                            frames.append(f.payload)
+                        }
+
+                        // SUB_ACK must be first, SCOPE_REVOKED("room:second") must be emitted,
+                        // room:first must bootstrap, and ZERO bootstrap frames may leak for room:second!
+                        guard case .subAck(let entries) = frames.first else {
+                            XCTFail("Expected SUB_ACK first, got \(frames)")
+                            await client.close(); return
+                        }
+                        XCTAssertEqual(entries.count, 2)
+                        XCTAssertTrue(frames.contains {
+                            if case .scopeRevoked("room:second", .accessRevoked, "revoked mid-batch") = $0 { return true }
+                            return false
+                        })
+                        XCTAssertTrue(frames.contains {
+                            if case .bootstrapEnd("room:first", 1) = $0 { return true }
+                            return false
+                        })
+                        for f in frames {
+                            switch f {
+                            case .bootstrapBegin("room:second", _, _, _),
+                                 .bootstrapChunk("room:second", _, _),
+                                 .bootstrapEnd("room:second", _):
+                                XCTFail("Leaked bootstrap frame for revoked scope room:second: \(f)")
+                            default:
+                                break
+                            }
+                        }
+
+                        await client.close()
+                    } catch {
+                        await client.close()
+                        throw error
+                    }
+                }
+            )
+            await backend.close()
+        } catch {
+            await backend.close()
+            throw error
+        }
+    }
 }

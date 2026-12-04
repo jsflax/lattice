@@ -401,6 +401,20 @@ final class SyncV2WireCodecTests: XCTestCase {
                 XCTFail("Expected frameTooLarge, got \(err)")
             }
         }
+
+        // Forced zstd on incompressible frame whose compressed form would exceed maxFrameBytes falls back cleanly
+        struct ExpandingCompressor: WireV2Compressor {
+            func compress(_ data: Data) throws -> Data { data + Data(repeating: 0xEE, count: 64) }
+            func decompress(_ data: Data, maxOutputBytes: Int) throws -> Data {
+                Data(data.prefix(maxOutputBytes))
+            }
+        }
+        let tightCodec = WireV2Codec(compressor: ExpandingCompressor(), compressionThreshold: 0, maxFrameBytes: 32)
+        let tightFrame = WireV2Frame(flags: [.schemaInterned, .zstdCompressed], requestId: 1, payload: .ping(clientTimeMs: 42))
+        let tightEncoded = try tightCodec.encodeFrame(tightFrame)
+        XCTAssertEqual(tightEncoded.count, 12, "Must fall back to uncompressed when compressed framing would exceed maxFrameBytes")
+        XCTAssertEqual(tightEncoded[1] & 0x01, 0)
+        XCTAssertEqual(try tightCodec.decodeFrame(tightEncoded).payload, tightFrame.payload)
     }
 
     // MARK: - HLC, FractionalIndex, CatchUpGateEvaluator & WritePolicyV2
@@ -421,13 +435,20 @@ final class SyncV2WireCodecTests: XCTestCase {
     }
 
     func testFractionalIndexStrictASCIIOrdering() {
+        XCTAssertTrue(FractionalIndex.isValidKey("V"))
+        XCTAssertTrue(FractionalIndex.isValidKey("01V"))
+        XCTAssertFalse(FractionalIndex.isValidKey(""))
+        XCTAssertFalse(FractionalIndex.isValidKey("0"))
+        XCTAssertFalse(FractionalIndex.isValidKey("V0"))
+        XCTAssertFalse(FractionalIndex.isValidKey("a-1"))
+
         let keys = FractionalIndex.generateKeys(count: 100)
         for i in 0..<keys.count {
-            XCTAssertNotEqual(keys[i].last, "0", "Generated fractional key at index \(i) must not end in '0'")
+            XCTAssertTrue(FractionalIndex.isValidKey(keys[i]), "Generated fractional key at index \(i) must be canonical")
             if i > 0 {
                 XCTAssertTrue(keys[i - 1].utf8.lexicographicallyPrecedes(keys[i].utf8))
                 let mid = FractionalIndex.between(keys[i - 1], keys[i])
-                XCTAssertNotEqual(mid.last, "0")
+                XCTAssertTrue(FractionalIndex.isValidKey(mid))
                 XCTAssertTrue(keys[i - 1].utf8.lexicographicallyPrecedes(mid.utf8))
                 XCTAssertTrue(mid.utf8.lexicographicallyPrecedes(keys[i].utf8))
             }

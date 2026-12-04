@@ -215,6 +215,8 @@ public extension Lattice {
 
 // MARK: - Router Core & Subprotocol Negotiation
 
+internal let _syncV2BeforeSubscribeDeliveryForTesting = NIOLockedValueBox<(@Sendable (String) async -> Void)?>(nil)
+
 internal enum SyncV2Router {
     /// Evaluates incoming `Sec-WebSocket-Protocol` headers per RFC 6455 §4.2.2.
     /// - If the client offered subprotocols, selects `lattice.sync.v2` or refuses (`nil`).
@@ -669,6 +671,10 @@ internal actor SyncV2Connection {
             )
 
         case .ping(let clientTimeMs):
+            guard principal != nil else {
+                await closeAndTearDown(code: .policyViolation)
+                return
+            }
             await sendFrame(
                 WireV2Frame(
                     flags: defaultOutboundFlags,
@@ -819,33 +825,31 @@ internal actor SyncV2Connection {
             return
         }
 
-        enum PendingDelivery {
-            case current(scopeKey: String, permissions: ScopePermissions, watermarkSeq: Int64)
-            case incremental(scopeKey: String, permissions: ScopePermissions, watermarkSeq: Int64, entries: [ScopeChangelogEntry])
-            case bootstrap(scopeKey: String, permissions: ScopePermissions, snapshot: SyncV2BootstrapSnapshot)
+        enum PreparedScope {
+            case denied(WireV2SubAckEntry)
+            case authorized(cursor: WireV2ScopeCursor, permissions: ScopePermissions, decision: CatchUpDecision)
         }
 
-        var subAckEntries: [WireV2SubAckEntry] = []
-        subAckEntries.reserveCapacity(scopes.count)
-        var pendingDeliveries: [PendingDelivery] = []
+        var prepared: [PreparedScope] = []
+        prepared.reserveCapacity(scopes.count)
 
         for cursor in scopes {
             let authResult = await authorizer.authorize(principal: currentPrincipal, scopeKey: cursor.scopeKey)
             switch authResult {
             case .deny(let status, let msg):
-                subAckEntries.append(
+                prepared.append(.denied(
                     WireV2SubAckEntry(scopeKey: cursor.scopeKey, status: status, watermarkSeq: 0, errorMessage: msg)
-                )
+                ))
             case .allow(let perms):
                 guard perms.contains(.read) else {
-                    subAckEntries.append(
+                    prepared.append(.denied(
                         WireV2SubAckEntry(
                             scopeKey: cursor.scopeKey,
                             status: .deniedPolicy,
                             watermarkSeq: 0,
                             errorMessage: "read permission denied"
                         )
-                    )
+                    ))
                     continue
                 }
                 let clientSeq = Int64(clamping: cursor.clientSeq)
@@ -858,55 +862,79 @@ internal actor SyncV2Connection {
                         ),
                         chunkSize: configuration.bootstrapChunkSize
                     )
-                    switch decision {
-                    case .streamCurrent(let wm):
-                        subAckEntries.append(
-                            WireV2SubAckEntry(
-                                scopeKey: cursor.scopeKey,
-                                status: .stream,
-                                watermarkSeq: UInt64(max(0, wm)),
-                                errorMessage: ""
-                            )
-                        )
-                        pendingDeliveries.append(.current(scopeKey: cursor.scopeKey, permissions: perms, watermarkSeq: wm))
-
-                    case .incrementalCatchUp(let wm, let entries):
-                        subAckEntries.append(
-                            WireV2SubAckEntry(
-                                scopeKey: cursor.scopeKey,
-                                status: .stream,
-                                watermarkSeq: cursor.clientSeq,
-                                errorMessage: ""
-                            )
-                        )
-                        pendingDeliveries.append(
-                            .incremental(scopeKey: cursor.scopeKey, permissions: perms, watermarkSeq: wm, entries: entries)
-                        )
-
-                    case .snapshotBootstrap(let snapshot):
-                        subAckEntries.append(
-                            WireV2SubAckEntry(
-                                scopeKey: cursor.scopeKey,
-                                status: .bootstrap,
-                                watermarkSeq: UInt64(max(0, snapshot.watermarkSeq)),
-                                errorMessage: ""
-                            )
-                        )
-                        pendingDeliveries.append(.bootstrap(scopeKey: cursor.scopeKey, permissions: perms, snapshot: snapshot))
-                    }
+                    prepared.append(.authorized(cursor: cursor, permissions: perms, decision: decision))
                 } catch {
                     configuration.logger.error(
                         "Sync v2 subscribeOrCatchUp failed",
                         metadata: ["scope": "\(cursor.scopeKey)", "error": "\(error)"]
                     )
-                    subAckEntries.append(
+                    prepared.append(.denied(
                         WireV2SubAckEntry(
                             scopeKey: cursor.scopeKey,
                             status: .deniedPolicy,
                             watermarkSeq: 0,
                             errorMessage: "backend subscribe error: \(error.localizedDescription)"
                         )
+                    ))
+                }
+            }
+        }
+
+        guard !isClosedOrRevoked, !ws.isClosed else { return }
+
+        enum PendingDelivery {
+            case current(scopeKey: String, generation: UInt64, watermarkSeq: Int64)
+            case incremental(scopeKey: String, generation: UInt64, watermarkSeq: Int64, entries: [ScopeChangelogEntry])
+            case bootstrap(scopeKey: String, generation: UInt64, snapshot: SyncV2BootstrapSnapshot)
+        }
+
+        // Register ALL authorized scopes synchronously (no await points) right before sending SUB_ACK,
+        // so SUB_ACK always precedes any SCOPE_REVOKED and any mid-batch revocation cancels later scopes.
+        var subAckEntries: [WireV2SubAckEntry] = []
+        subAckEntries.reserveCapacity(prepared.count)
+        var pendingDeliveries: [PendingDelivery] = []
+
+        for item in prepared {
+            switch item {
+            case .denied(let entry):
+                subAckEntries.append(entry)
+            case .authorized(let cursor, let perms, let decision):
+                let gen = registerScopeGeneration(scopeKey: cursor.scopeKey, permissions: perms)
+                switch decision {
+                case .streamCurrent(let wm):
+                    subAckEntries.append(
+                        WireV2SubAckEntry(
+                            scopeKey: cursor.scopeKey,
+                            status: .stream,
+                            watermarkSeq: UInt64(max(0, wm)),
+                            errorMessage: ""
+                        )
                     )
+                    pendingDeliveries.append(.current(scopeKey: cursor.scopeKey, generation: gen, watermarkSeq: wm))
+
+                case .incrementalCatchUp(let wm, let entries):
+                    subAckEntries.append(
+                        WireV2SubAckEntry(
+                            scopeKey: cursor.scopeKey,
+                            status: .stream,
+                            watermarkSeq: cursor.clientSeq,
+                            errorMessage: ""
+                        )
+                    )
+                    pendingDeliveries.append(
+                        .incremental(scopeKey: cursor.scopeKey, generation: gen, watermarkSeq: wm, entries: entries)
+                    )
+
+                case .snapshotBootstrap(let snapshot):
+                    subAckEntries.append(
+                        WireV2SubAckEntry(
+                            scopeKey: cursor.scopeKey,
+                            status: .bootstrap,
+                            watermarkSeq: UInt64(max(0, snapshot.watermarkSeq)),
+                            errorMessage: ""
+                        )
+                    )
+                    pendingDeliveries.append(.bootstrap(scopeKey: cursor.scopeKey, generation: gen, snapshot: snapshot))
                 }
             }
         }
@@ -914,16 +942,26 @@ internal actor SyncV2Connection {
         // 1. Emit the batched SUB_ACK first.
         await sendFrame(WireV2Frame(flags: defaultOutboundFlags, requestId: requestId, payload: .subAck(entries: subAckEntries)))
 
-        // 2. Stream catch-up/bootstrap payloads and attach live observers per scope.
+        // 2. Stream catch-up/bootstrap payloads and attach live observers per scope,
+        //    re-checking `isCurrentGeneration` before every delivery so mid-batch revocations stop leaks.
         for delivery in pendingDeliveries {
             guard !isClosedOrRevoked, !ws.isClosed else { break }
+            let deliveryScope: String
             switch delivery {
-            case .current(let scopeKey, let perms, let watermarkSeq):
-                let gen = registerScopeGeneration(scopeKey: scopeKey, permissions: perms)
+            case .current(let s, _, _), .incremental(let s, _, _, _), .bootstrap(let s, _, _):
+                deliveryScope = s
+            }
+            if let hook = _syncV2BeforeSubscribeDeliveryForTesting.withLockedValue({ $0 }) {
+                await hook(deliveryScope)
+            }
+            guard !isClosedOrRevoked, !ws.isClosed else { break }
+            switch delivery {
+            case .current(let scopeKey, let gen, let watermarkSeq):
+                guard isCurrentGeneration(scopeKey: scopeKey, generation: gen) else { continue }
                 await attachLiveObserver(tenantId: currentPrincipal.tenantId, scopeKey: scopeKey, afterSeq: watermarkSeq, generation: gen)
 
-            case .incremental(let scopeKey, let perms, let watermarkSeq, let entries):
-                let gen = registerScopeGeneration(scopeKey: scopeKey, permissions: perms)
+            case .incremental(let scopeKey, let gen, let watermarkSeq, let entries):
+                guard isCurrentGeneration(scopeKey: scopeKey, generation: gen) else { continue }
                 for entry in entries {
                     guard isCurrentGeneration(scopeKey: scopeKey, generation: gen), !isClosedOrRevoked else { break }
                     await sendChangelogEntry(entry)
@@ -932,8 +970,8 @@ internal actor SyncV2Connection {
                     await attachLiveObserver(tenantId: currentPrincipal.tenantId, scopeKey: scopeKey, afterSeq: watermarkSeq, generation: gen)
                 }
 
-            case .bootstrap(let scopeKey, let perms, let snapshot):
-                let gen = registerScopeGeneration(scopeKey: scopeKey, permissions: perms)
+            case .bootstrap(let scopeKey, let gen, let snapshot):
+                guard isCurrentGeneration(scopeKey: scopeKey, generation: gen) else { continue }
                 for frame in snapshot.toFrames(requestId: 0) {
                     guard isCurrentGeneration(scopeKey: scopeKey, generation: gen), !isClosedOrRevoked else { break }
                     await sendFrame(WireV2Frame(flags: defaultOutboundFlags, requestId: frame.requestId, payload: frame.payload))

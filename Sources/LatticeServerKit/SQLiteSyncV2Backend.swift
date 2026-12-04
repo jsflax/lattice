@@ -1005,6 +1005,10 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
         let reason: String
     }
 
+    private struct PolicyViolationInternalError: Error {
+        let reason: String
+    }
+
     private struct ScopeMoveRecord {
         let model: LatticeModelDescriptor
         let globalId: UUID
@@ -1015,30 +1019,50 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
     public func applyUploadTransaction(
         _ request: SyncV2UploadRequest
     ) async throws -> SyncV2UploadResult {
-        // 1. Validate clock drift against server wall clock.
-        let serverHLC: HLC
-        do {
-            serverHLC = try clock.observeRemote(
-                request.txHLC,
-                rejectOnExcessDrift: configuration.clockSkewPolicy == .reject
-            )
-        } catch let error as HLCError {
-            return .nack(txId: request.txId, code: .policy, reason: error.description)
-        }
-
-        // 2. Pre-validate schema references (fail fast with NACK(.schema)).
+        // 1. Validate schema references (fail fast with NACK(.schema)).
         if let schemaErr = validateInstructionSchema(request.instructions) {
             return .nack(txId: request.txId, code: .schema, reason: schemaErr)
         }
 
-        // 3. Execute atomic SQLite transaction under serialized writer lock.
+        // 2. Reject client-uploaded server-synthesized ScopeEnter/ScopeExit instructions.
+        //    Clients trigger scope moves by updating colId 0 (`scopeKey`) on a live row owned by request.scopeKey.
+        for instr in request.instructions {
+            switch instr {
+            case .scopeEnter, .scopeExit:
+                return .nack(
+                    txId: request.txId,
+                    code: .policy,
+                    reason: "ScopeEnter and ScopeExit are server-synthesized; move rows by updating colId 0 (scopeKey)"
+                )
+            default:
+                break
+            }
+        }
+
+        // 3. Validate & sanitize ALL HLCs (txHLC, per-instruction HLCs, per-column HLCs, and nested sub-instructions)
+        //    against bit-63 corruption (always rejected) and future drift (`clockSkewPolicy`).
+        let sanitizedRequest: SyncV2UploadRequest
+        let serverHLC: HLC
+        do {
+            let validated = try validateAndSanitizeHLCs(request: request)
+            sanitizedRequest = validated.request
+            serverHLC = validated.serverHLC
+        } catch let policyErr as PolicyViolationInternalError {
+            return .nack(txId: request.txId, code: .policy, reason: policyErr.reason)
+        } catch let hlcErr as HLCError {
+            return .nack(txId: request.txId, code: .policy, reason: hlcErr.description)
+        }
+
+        // 4. Execute atomic SQLite transaction under serialized writer lock.
         let committedOutcome: (primarySeq: Int64, secondarySeqs: [String: Int64], entries: [ScopeChangelogEntry])
         do {
             committedOutcome = try writerLock.withLock {
-                try executeUploadTransactionLocked(request: request)
+                try executeUploadTransactionLocked(request: sanitizedRequest)
             }
         } catch let casErr as CASConflictInternalError {
             return .nack(txId: request.txId, code: .casConflict, reason: casErr.reason)
+        } catch let policyErr as PolicyViolationInternalError {
+            return .nack(txId: request.txId, code: .policy, reason: policyErr.reason)
         } catch let sqlErr as SQLiteSyncV2Error {
             switch sqlErr {
             case .sqlError(let code, let ext, let message, _):
@@ -1056,7 +1080,7 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
             }
         }
 
-        // 4. Fan out committed changelog entries to in-process live subscribers AFTER COMMIT.
+        // 5. Fan out committed changelog entries to in-process live subscribers AFTER COMMIT.
         await hub.publishCommits(committedOutcome.entries)
 
         return .ack(
@@ -1067,38 +1091,316 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
         )
     }
 
+    /// Validates and (when `clockSkewPolicy == .clamp`) clamps every HLC inside an upload transaction.
+    /// Bit-63-set HLCs are ALWAYS rejected with `PolicyViolationInternalError` to preserve signed 64-bit SQL ordering.
+    private func validateAndSanitizeHLCs(
+        request: SyncV2UploadRequest
+    ) throws -> (request: SyncV2UploadRequest, serverHLC: HLC) {
+        let nowMs = HLCClock.systemUnixMs()
+        let maxAllowedMs = min(nowMs &+ configuration.maxFutureDriftMs, HLC.maxPhysicalMs)
+        let rejectOnDrift = configuration.clockSkewPolicy == .reject
+        var maxObservedHLC = HLC.zero
+
+        func check(_ hlc: HLC, label: String) throws -> HLC {
+            if (hlc.rawValue & (UInt64(1) << 63)) != 0 {
+                throw PolicyViolationInternalError(
+                    reason: "Invalid \(label): bit 63 must be 0 for signed 64-bit SQL parity"
+                )
+            }
+            let effective: HLC
+            if hlc.physicalMs > maxAllowedMs {
+                if rejectOnDrift {
+                    throw HLCError.clockSkewExceeded(
+                        remoteMs: hlc.physicalMs,
+                        localMs: nowMs,
+                        maxDriftMs: configuration.maxFutureDriftMs
+                    )
+                }
+                effective = HLC(physicalMs: maxAllowedMs, logical: 0)
+            } else {
+                effective = hlc
+            }
+            if effective > maxObservedHLC {
+                maxObservedHLC = effective
+            }
+            return effective
+        }
+
+        func sanitizeColumns(_ cols: [WireV2ColumnUpdate]) throws -> [WireV2ColumnUpdate] {
+            try cols.map { col in
+                let checked = try check(col.colHLC, label: "colHLC(col \(col.colId))")
+                return WireV2ColumnUpdate(colId: col.colId, value: col.value, colHLC: checked, actorHash: col.actorHash)
+            }
+        }
+
+        func sanitizeInstruction(_ instr: WireV2Instruction) throws -> WireV2Instruction {
+            switch instr {
+            case .insertObject(let tid, let gid, let hlc, let actor, let cols):
+                return .insertObject(
+                    tableId: tid,
+                    globalId: gid,
+                    hlc: try check(hlc, label: "InsertObject.hlc"),
+                    actorHash: actor,
+                    columns: try sanitizeColumns(cols)
+                )
+            case .updateColumns(let tid, let gid, let cols):
+                return .updateColumns(tableId: tid, globalId: gid, columns: try sanitizeColumns(cols))
+            case .eraseObject(let tid, let gid, let delHLC, let actor):
+                return .eraseObject(
+                    tableId: tid,
+                    globalId: gid,
+                    deletedHLC: try check(delHLC, label: "EraseObject.deletedHLC"),
+                    actorHash: actor
+                )
+            case .setLink(let lid, let lhs, let rhs, let rhsType, let hlc, let actor):
+                return .setLink(
+                    linkTableId: lid,
+                    lhs: lhs,
+                    rhs: rhs,
+                    rhsTypeId: rhsType,
+                    hlc: try check(hlc, label: "SetLink.hlc"),
+                    actorHash: actor
+                )
+            case .linkListInsert(let lid, let gid, let lhs, let rhs, let rhsType, let ord, let hlc, let actor):
+                return .linkListInsert(
+                    linkTableId: lid,
+                    globalId: gid,
+                    lhs: lhs,
+                    rhs: rhs,
+                    rhsTypeId: rhsType,
+                    ord: ord,
+                    hlc: try check(hlc, label: "LinkListInsert.hlc"),
+                    actorHash: actor
+                )
+            case .linkListMove(let lid, let gid, let lhs, let newOrd, let hlc, let actor):
+                return .linkListMove(
+                    linkTableId: lid,
+                    globalId: gid,
+                    lhs: lhs,
+                    newOrd: newOrd,
+                    hlc: try check(hlc, label: "LinkListMove.hlc"),
+                    actorHash: actor
+                )
+            case .linkListErase(let lid, let gid, let lhs, let delHLC, let actor):
+                return .linkListErase(
+                    linkTableId: lid,
+                    globalId: gid,
+                    lhs: lhs,
+                    deletedHLC: try check(delHLC, label: "LinkListErase.deletedHLC"),
+                    actorHash: actor
+                )
+            case .unionUpsert(let uid, let gid, let tag, let hlc, let actor, let cols):
+                return .unionUpsert(
+                    unionTableId: uid,
+                    globalId: gid,
+                    caseTag: tag,
+                    hlc: try check(hlc, label: "UnionUpsert.hlc"),
+                    actorHash: actor,
+                    columns: try sanitizeColumns(cols)
+                )
+            case .geoListReplace(let gid, let pid, let hlc, let actor, let boxes):
+                return .geoListReplace(
+                    geoTableId: gid,
+                    parentId: pid,
+                    hlc: try check(hlc, label: "GeoListReplace.hlc"),
+                    actorHash: actor,
+                    boxes: boxes
+                )
+            case .scopeEnter(let tid, let gid, let from, let enterHLC, let actor, let cols, let subs):
+                return .scopeEnter(
+                    tableId: tid,
+                    globalId: gid,
+                    fromScope: from,
+                    enterHLC: try check(enterHLC, label: "ScopeEnter.enterHLC"),
+                    actorHash: actor,
+                    columns: try sanitizeColumns(cols),
+                    subInstructions: try subs.map(sanitizeInstruction)
+                )
+            case .scopeExit(let tid, let gid, let to, let exitHLC, let actor):
+                return .scopeExit(
+                    tableId: tid,
+                    globalId: gid,
+                    toScope: to,
+                    exitHLC: try check(exitHLC, label: "ScopeExit.exitHLC"),
+                    actorHash: actor
+                )
+            case .assertCondition:
+                return instr
+            }
+        }
+
+        let sanitizedTxHLC = try check(request.txHLC, label: "txHLC")
+        let sanitizedInstrs = try request.instructions.map(sanitizeInstruction)
+        let serverHLC = try clock.observeRemote(
+            maxObservedHLC,
+            nowMs: nowMs,
+            rejectOnExcessDrift: rejectOnDrift
+        )
+        let sanitized = SyncV2UploadRequest(
+            tenantId: request.tenantId,
+            txId: request.txId,
+            scopeKey: request.scopeKey,
+            txHLC: sanitizedTxHLC,
+            originActor: request.originActor,
+            instructions: sanitizedInstrs
+        )
+        return (sanitized, serverHLC)
+    }
+
     private func executeUploadTransactionLocked(
         request: SyncV2UploadRequest
     ) throws -> (primarySeq: Int64, secondarySeqs: [String: Int64], entries: [ScopeChangelogEntry]) {
         try writerDB.execute("BEGIN IMMEDIATE;")
         do {
-            // A. Snapshot previous live scopes for rows whose scope_key may change.
+            // A. Verify strict scope ownership for ALL existing rows targeted by this transaction and
+            //    snapshot previous live scopes for rows whose scope_key may change.
+            //    A client uploading to `request.scopeKey` may ONLY mutate rows owned by `request.scopeKey`
+            //    (cross-scope moves must upload under `request.scopeKey == oldScope` with `colId 0 -> newScope`).
             var previousScopes: [String: String] = [:]
             for instr in request.instructions {
                 switch instr {
-                case .insertObject(let tableId, let globalId, _, _, let cols),
-                     .updateColumns(let tableId, let globalId, let cols):
-                    if cols.contains(where: { $0.colId == 0 }),
-                       let model = manifest.model(tableId: tableId),
-                       let liveScope = try fetchExistingLiveScope(
-                           on: writerDB,
-                           model: model,
-                           tenantId: request.tenantId,
-                           globalId: globalId
-                       ) {
-                        previousScopes["\(tableId):\(globalId.uuidString)"] = liveScope
+                case .insertObject(let tableId, let globalId, _, _, let cols):
+                    guard let model = manifest.model(tableId: tableId) else {
+                        throw SQLiteSyncV2Error.unknownTableId(tableId)
                     }
-                default:
+                    if let existing = try fetchExistingRowScope(
+                        on: writerDB,
+                        model: model,
+                        tenantId: request.tenantId,
+                        globalId: globalId
+                    ) {
+                        guard existing.scopeKey == request.scopeKey else {
+                            throw PolicyViolationInternalError(
+                                reason: "Cross-scope write denied: row \(globalId) in '\(model.name)' does not belong to scope '\(request.scopeKey)'"
+                            )
+                        }
+                        if existing.isAlive {
+                            previousScopes["\(tableId):\(globalId.uuidString)"] = existing.scopeKey
+                        } else if let explicitScope = Self.extractScopeKey(from: cols), explicitScope != request.scopeKey {
+                            throw PolicyViolationInternalError(
+                                reason: "Resurrecting InsertObject scope_key '\(explicitScope)' must match upload scope '\(request.scopeKey)'"
+                            )
+                        }
+                    } else if let explicitScope = Self.extractScopeKey(from: cols), explicitScope != request.scopeKey {
+                        throw PolicyViolationInternalError(
+                            reason: "InsertObject scope_key '\(explicitScope)' must match upload scope '\(request.scopeKey)'"
+                        )
+                    }
+
+                case .updateColumns(let tableId, let globalId, _):
+                    guard let model = manifest.model(tableId: tableId) else {
+                        throw SQLiteSyncV2Error.unknownTableId(tableId)
+                    }
+                    if let existing = try fetchExistingRowScope(
+                        on: writerDB,
+                        model: model,
+                        tenantId: request.tenantId,
+                        globalId: globalId
+                    ) {
+                        guard existing.scopeKey == request.scopeKey else {
+                            throw PolicyViolationInternalError(
+                                reason: "Cross-scope update denied: row \(globalId) in '\(model.name)' does not belong to scope '\(request.scopeKey)'"
+                            )
+                        }
+                        if existing.isAlive {
+                            previousScopes["\(tableId):\(globalId.uuidString)"] = existing.scopeKey
+                        }
+                    }
+
+                case .eraseObject(let tableId, let globalId, _, _):
+                    guard let model = manifest.model(tableId: tableId) else {
+                        throw SQLiteSyncV2Error.unknownTableId(tableId)
+                    }
+                    if let existing = try fetchExistingRowScope(
+                        on: writerDB,
+                        model: model,
+                        tenantId: request.tenantId,
+                        globalId: globalId
+                    ) {
+                        guard existing.scopeKey == request.scopeKey else {
+                            throw PolicyViolationInternalError(
+                                reason: "Cross-scope erase denied: row \(globalId) in '\(model.name)' does not belong to scope '\(request.scopeKey)'"
+                            )
+                        }
+                    }
+
+                case .setLink(let linkTableId, let lhs, _, _, _, _):
+                    guard let link = manifest.link(tableId: linkTableId) else {
+                        throw SQLiteSyncV2Error.unknownTableId(linkTableId)
+                    }
+                    try verifyScopeOwnershipForSideRow(
+                        on: writerDB,
+                        tableName: link.pgTableName,
+                        keyColumn: "lhs",
+                        keyId: lhs,
+                        ownerModelName: link.ownerModel,
+                        ownerId: lhs,
+                        tenantId: request.tenantId,
+                        expectedScope: request.scopeKey
+                    )
+
+                case .linkListInsert(let linkTableId, let globalId, let lhs, _, _, _, _, _),
+                     .linkListMove(let linkTableId, let globalId, let lhs, _, _, _),
+                     .linkListErase(let linkTableId, let globalId, let lhs, _, _):
+                    guard let link = manifest.link(tableId: linkTableId) else {
+                        throw SQLiteSyncV2Error.unknownTableId(linkTableId)
+                    }
+                    try verifyScopeOwnershipForSideRow(
+                        on: writerDB,
+                        tableName: link.pgTableName,
+                        keyColumn: "global_id",
+                        keyId: globalId,
+                        ownerModelName: link.ownerModel,
+                        ownerId: lhs,
+                        tenantId: request.tenantId,
+                        expectedScope: request.scopeKey
+                    )
+
+                case .unionUpsert(let unionTableId, let globalId, _, _, _, _):
+                    guard let unionDesc = manifest.union(tableId: unionTableId) else {
+                        throw SQLiteSyncV2Error.unknownTableId(unionTableId)
+                    }
+                    try verifyScopeOwnershipForSideRow(
+                        on: writerDB,
+                        tableName: unionDesc.pgTableName,
+                        keyColumn: "global_id",
+                        keyId: globalId,
+                        ownerModelName: nil,
+                        ownerId: nil,
+                        tenantId: request.tenantId,
+                        expectedScope: request.scopeKey
+                    )
+
+                case .geoListReplace(let geoTableId, let parentId, _, _, _):
+                    guard let geo = manifest.geoList(tableId: geoTableId) else {
+                        throw SQLiteSyncV2Error.unknownTableId(geoTableId)
+                    }
+                    try verifyScopeOwnershipForGeoList(
+                        on: writerDB,
+                        geo: geo,
+                        parentId: parentId,
+                        tenantId: request.tenantId,
+                        expectedScope: request.scopeKey
+                    )
+
+                case .scopeEnter, .scopeExit:
+                    throw PolicyViolationInternalError(
+                        reason: "ScopeEnter and ScopeExit are server-synthesized"
+                    )
+
+                case .assertCondition:
                     break
                 }
             }
 
             // B. Evaluate ALL AssertCondition CAS preconditions BEFORE mutating anything.
+            //    Strictly scoped to `request.scopeKey` so rows in other scopes are invisible (no read/existence oracle).
             for instr in request.instructions {
                 if case .assertCondition(let tableId, let globalId, let colId, let expected) = instr {
                     let matched = try evaluateAssertCondition(
                         on: writerDB,
                         tenantId: request.tenantId,
+                        scopeKey: request.scopeKey,
                         tableId: tableId,
                         globalId: globalId,
                         colId: colId,
@@ -1316,36 +1618,10 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                     )
                     primaryChangelogInstructions.append(instr)
 
-                case .scopeEnter(let tableId, let globalId, _, let enterHLC, let enterActor, let columns, let subInstructions):
-                    guard let model = manifest.model(tableId: tableId) else {
-                        throw SQLiteSyncV2Error.unknownTableId(tableId)
-                    }
-                    let effectiveScope = Self.extractScopeKey(from: columns) ?? request.scopeKey
-                    let effectiveHLC = enterHLC.rawValue != 0 ? enterHLC : request.txHLC
-                    let effectiveActor = enterActor != 0 ? enterActor : request.originActor
-                    try applyInsertObject(
-                        on: writerDB,
-                        tenantId: request.tenantId,
-                        model: model,
-                        globalId: globalId,
-                        scopeKey: effectiveScope,
-                        txHLC: effectiveHLC,
-                        actorHash: effectiveActor,
-                        columns: columns
+                case .scopeEnter, .scopeExit:
+                    throw PolicyViolationInternalError(
+                        reason: "ScopeEnter and ScopeExit are server-synthesized"
                     )
-                    for nested in subInstructions {
-                        try applyNestedSideInstruction(
-                            on: writerDB,
-                            tenantId: request.tenantId,
-                            scopeKey: effectiveScope,
-                            defaultActorHash: Int64(effectiveActor),
-                            instruction: nested
-                        )
-                    }
-                    primaryChangelogInstructions.append(instr)
-
-                case .scopeExit:
-                    primaryChangelogInstructions.append(instr)
                 }
             }
 
@@ -1723,6 +1999,81 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
         try stmt.run(binds)
     }
 
+    private func fetchExistingRowScope(
+        on db: SQLiteHandle,
+        model: LatticeModelDescriptor,
+        tenantId: UUID,
+        globalId: UUID
+    ) throws -> (scopeKey: String, isAlive: Bool)? {
+        let qTable = PostgresIdentifier.quoted(model.pgTableName)
+        let stmt = try db.prepare("""
+            SELECT "scope_key", "_created_hlc", "_deleted_hlc" FROM \(qTable)
+            WHERE "tenant_id" = ? AND "global_id" = ?;
+            """)
+        try stmt.bind([.text(Self.uuidText(tenantId)), .text(Self.uuidText(globalId))])
+        guard try stmt.step(), let scope = stmt.text(0) else { return nil }
+        let created = HLC(signedInt64: stmt.int64(1) ?? 0)
+        let deleted = HLC(signedInt64: stmt.int64(2) ?? 0)
+        return (scope, created > deleted)
+    }
+
+    private func verifyScopeOwnershipForSideRow(
+        on db: SQLiteHandle,
+        tableName: String,
+        keyColumn: String,
+        keyId: UUID,
+        ownerModelName: String?,
+        ownerId: UUID?,
+        tenantId: UUID,
+        expectedScope: String
+    ) throws {
+        let qTable = PostgresIdentifier.quoted(tableName)
+        let qKey = PostgresIdentifier.quoted(keyColumn)
+        let stmt = try db.prepare("""
+            SELECT "scope_key" FROM \(qTable)
+            WHERE "tenant_id" = ? AND \(qKey) = ?;
+            """)
+        try stmt.bind([.text(Self.uuidText(tenantId)), .text(Self.uuidText(keyId))])
+        if try stmt.step(), let existingScope = stmt.text(0), existingScope != expectedScope {
+            throw PolicyViolationInternalError(
+                reason: "Cross-scope write denied: side row \(keyId) in '\(tableName)' does not belong to scope '\(expectedScope)'"
+            )
+        }
+        if let ownerModelName, let ownerId, let ownerModel = manifest.model(named: ownerModelName),
+           let ownerRow = try fetchExistingRowScope(on: db, model: ownerModel, tenantId: tenantId, globalId: ownerId),
+           ownerRow.scopeKey != expectedScope {
+            throw PolicyViolationInternalError(
+                reason: "Cross-scope write denied: owner \(ownerId) in '\(ownerModel.name)' does not belong to scope '\(expectedScope)'"
+            )
+        }
+    }
+
+    private func verifyScopeOwnershipForGeoList(
+        on db: SQLiteHandle,
+        geo: LatticeGeoListDescriptor,
+        parentId: UUID,
+        tenantId: UUID,
+        expectedScope: String
+    ) throws {
+        let stmt = try db.prepare("""
+            SELECT "scope_key" FROM "lt_geolist_meta"
+            WHERE "tenant_id" = ? AND "table_name" = ? AND "parent_id" = ?;
+            """)
+        try stmt.bind([.text(Self.uuidText(tenantId)), .text(geo.pgTableName), .text(Self.uuidText(parentId))])
+        if try stmt.step(), let existingScope = stmt.text(0), existingScope != expectedScope {
+            throw PolicyViolationInternalError(
+                reason: "Cross-scope write denied: geo-list \(parentId) in '\(geo.pgTableName)' does not belong to scope '\(expectedScope)'"
+            )
+        }
+        if let ownerModel = manifest.model(named: geo.ownerModel),
+           let ownerRow = try fetchExistingRowScope(on: db, model: ownerModel, tenantId: tenantId, globalId: parentId),
+           ownerRow.scopeKey != expectedScope {
+            throw PolicyViolationInternalError(
+                reason: "Cross-scope write denied: owner \(parentId) in '\(ownerModel.name)' does not belong to scope '\(expectedScope)'"
+            )
+        }
+    }
+
     private func fetchExistingLiveScope(
         on db: SQLiteHandle,
         model: LatticeModelDescriptor,
@@ -1742,6 +2093,7 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
     private func evaluateAssertCondition(
         on db: SQLiteHandle,
         tenantId: UUID,
+        scopeKey: String,
         tableId: UInt32,
         globalId: UUID,
         colId: UInt32,
@@ -1750,8 +2102,11 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
         guard let model = manifest.model(tableId: tableId) else {
             throw SQLiteSyncV2Error.unknownTableId(tableId)
         }
+        // Strictly filter by `row.scopeKey == scopeKey` so rows in unauthorized scopes are completely
+        // invisible (returning identical CAS failure as non-existent rows — zero existence/value oracle).
         guard let row = try fetchModelRow(on: db, model: model, tenantId: tenantId, globalId: globalId),
-              row.isAlive else {
+              row.isAlive,
+              row.scopeKey == scopeKey else {
             return false
         }
         if colId == 0 {
@@ -1774,15 +2129,35 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
         actorHash: UInt32,
         columns: [WireV2ColumnUpdate]
     ) throws {
-        let scopeUpd = columns.first(where: { $0.colId == 0 })
-        let scopeHLC = scopeUpd?.colHLC ?? txHLC
-        let scopeActor = (scopeUpd?.actorHash ?? 0) != 0 ? scopeUpd!.actorHash : actorHash
-        let scopeStamp = HLCStamp(hlc: scopeHLC, actorHash: scopeActor)
-
+        var bestScopeUpd: WireV2ColumnUpdate?
         var updateByColId: [UInt16: WireV2ColumnUpdate] = [:]
-        for upd in columns where upd.colId != 0 {
-            updateByColId[UInt16(upd.colId)] = upd
+        for upd in columns {
+            let updActor = upd.actorHash != 0 ? upd.actorHash : actorHash
+            let updStamp = HLCStamp(hlc: upd.colHLC, actorHash: updActor)
+            if upd.colId == 0 {
+                if let prev = bestScopeUpd {
+                    let prevActor = prev.actorHash != 0 ? prev.actorHash : actorHash
+                    if updStamp > HLCStamp(hlc: prev.colHLC, actorHash: prevActor) {
+                        bestScopeUpd = upd
+                    }
+                } else {
+                    bestScopeUpd = upd
+                }
+            } else {
+                let key = UInt16(upd.colId)
+                if let prev = updateByColId[key] {
+                    let prevActor = prev.actorHash != 0 ? prev.actorHash : actorHash
+                    if updStamp > HLCStamp(hlc: prev.colHLC, actorHash: prevActor) {
+                        updateByColId[key] = upd
+                    }
+                } else {
+                    updateByColId[key] = upd
+                }
+            }
         }
+        let scopeHLC = bestScopeUpd?.colHLC ?? txHLC
+        let scopeActor = (bestScopeUpd?.actorHash ?? 0) != 0 ? bestScopeUpd!.actorHash : actorHash
+        let scopeStamp = HLCStamp(hlc: scopeHLC, actorHash: scopeActor)
 
         if var existing = try fetchModelRow(on: db, model: model, tenantId: tenantId, globalId: globalId) {
             let isResurrecting = (existing.createdHLC <= existing.deletedHLC) && (txHLC > existing.deletedHLC)
@@ -1795,11 +2170,16 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                 freshHLCs.set(scopeStamp, at: 0)
                 var freshValues: [UInt16: WireV2Value] = [:]
                 for col in model.columns {
-                    let upd = updateByColId[col.id]
-                    let colHLC = upd?.colHLC ?? txHLC
-                    let colActor = (upd?.actorHash ?? 0) != 0 ? upd!.actorHash : actorHash
-                    freshValues[col.id] = upd?.value ?? .null
-                    freshHLCs.set(HLCStamp(hlc: colHLC, actorHash: colActor), at: Int(col.id))
+                    if let upd = updateByColId[col.id] {
+                        let colActor = upd.actorHash != 0 ? upd.actorHash : actorHash
+                        freshValues[col.id] = upd.value
+                        freshHLCs.set(HLCStamp(hlc: upd.colHLC, actorHash: colActor), at: Int(col.id))
+                    } else {
+                        // Omitted columns reset to NULL on resurrection with HLCStamp.zero so
+                        // subsequent explicit updates win cleanly (parity with LatticeCore & LatticePostgres).
+                        freshValues[col.id] = .null
+                        freshHLCs.set(.zero, at: Int(col.id))
+                    }
                 }
                 existing.values = freshValues
                 existing.colHLCs = freshHLCs
@@ -1808,14 +2188,14 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                     existing.scopeKey = scopeKey
                     existing.colHLCs.set(scopeStamp, at: 0)
                 }
+                // On a live row, only merge columns explicitly present in `InsertObject` —
+                // omitted columns carry HLC 0 and never stomp existing live fields!
                 for col in model.columns {
-                    let upd = updateByColId[col.id]
-                    let val = upd?.value ?? .null
-                    let colHLC = upd?.colHLC ?? txHLC
-                    let colActor = (upd?.actorHash ?? 0) != 0 ? upd!.actorHash : actorHash
-                    let incoming = HLCStamp(hlc: colHLC, actorHash: colActor)
-                    if colHLC > existing.deletedHLC && incoming > existing.colHLCs.stamp(at: Int(col.id)) {
-                        existing.values[col.id] = val
+                    guard let upd = updateByColId[col.id] else { continue }
+                    let colActor = upd.actorHash != 0 ? upd.actorHash : actorHash
+                    let incoming = HLCStamp(hlc: upd.colHLC, actorHash: colActor)
+                    if upd.colHLC > existing.deletedHLC && incoming > existing.colHLCs.stamp(at: Int(col.id)) {
+                        existing.values[col.id] = upd.value
                         existing.colHLCs.set(incoming, at: Int(col.id))
                     }
                 }
@@ -1826,11 +2206,14 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
             hlcVec.set(scopeStamp, at: 0)
             var values: [UInt16: WireV2Value] = [:]
             for col in model.columns {
-                let upd = updateByColId[col.id]
-                let colHLC = upd?.colHLC ?? txHLC
-                let colActor = (upd?.actorHash ?? 0) != 0 ? upd!.actorHash : actorHash
-                values[col.id] = upd?.value ?? .null
-                hlcVec.set(HLCStamp(hlc: colHLC, actorHash: colActor), at: Int(col.id))
+                if let upd = updateByColId[col.id] {
+                    let colActor = upd.actorHash != 0 ? upd.actorHash : actorHash
+                    values[col.id] = upd.value
+                    hlcVec.set(HLCStamp(hlc: upd.colHLC, actorHash: colActor), at: Int(col.id))
+                } else {
+                    values[col.id] = .null
+                    hlcVec.set(.zero, at: Int(col.id))
+                }
             }
             let row = StoredModelRow(
                 scopeKey: scopeKey,
@@ -1965,10 +2348,14 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
     ) throws {
         let qTable = PostgresIdentifier.quoted(link.pgTableName)
         let hlcVal = hlc.signedInt64
+        let isResurrecting = """
+            (\(qTable)."_created_hlc" <= \(qTable)."_deleted_hlc" AND excluded."_created_hlc" > \(qTable)."_deleted_hlc")
+            """
         let wins = """
-            excluded."_hlc" > \(qTable)."_deleted_hlc"
-            AND (excluded."_hlc" > \(qTable)."_hlc"
-                 OR (excluded."_hlc" = \(qTable)."_hlc" AND excluded."_actor_hash" > \(qTable)."_actor_hash"))
+            (\(isResurrecting)
+             OR (excluded."_hlc" > \(qTable)."_deleted_hlc"
+                 AND (excluded."_hlc" > \(qTable)."_hlc"
+                      OR (excluded."_hlc" = \(qTable)."_hlc" AND excluded."_actor_hash" > \(qTable)."_actor_hash"))))
             """
         let stmt = try db.prepare("""
             INSERT INTO \(qTable) (
@@ -2015,6 +2402,7 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
             WHERE "tenant_id" = ?
               AND "global_id" = ?
               AND "_created_hlc" > "_deleted_hlc"
+              AND ? > "_deleted_hlc"
               AND (? > "_hlc" OR (? = "_hlc" AND ? > "_actor_hash"));
             """)
         let hlcVal = hlc.signedInt64
@@ -2024,6 +2412,7 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
             .int64(actorHash),
             .text(Self.uuidText(tenantId)),
             .text(Self.uuidText(globalId)),
+            .int64(hlcVal),
             .int64(hlcVal),
             .int64(hlcVal),
             .int64(actorHash),
@@ -2070,9 +2459,17 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
         actorHash: Int64
     ) throws {
         let qTable = PostgresIdentifier.quoted(unionDesc.pgTableName)
-        var colMap: [UInt16: WireV2Value] = [:]
+        var colMap: [UInt16: WireV2ColumnUpdate] = [:]
+        let defaultActor = UInt32(truncatingIfNeeded: actorHash)
         for c in columns {
-            colMap[UInt16(c.colId)] = c.value
+            let key = UInt16(c.colId)
+            let cStamp = HLCStamp(hlc: c.colHLC, actorHash: c.actorHash != 0 ? c.actorHash : defaultActor)
+            if let prev = colMap[key] {
+                let pStamp = HLCStamp(hlc: prev.colHLC, actorHash: prev.actorHash != 0 ? prev.actorHash : defaultActor)
+                if cStamp > pStamp { colMap[key] = c }
+            } else {
+                colMap[key] = c
+            }
         }
         var insertCols = [
             "\"tenant_id\"", "\"global_id\"", "\"scope_key\"", "\"case_tag\"",
@@ -2096,7 +2493,7 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
             "\"_created_hlc\" = MAX(\(qTable).\"_created_hlc\", excluded.\"_created_hlc\")",
         ]
         for col in unionDesc.payloadColumns {
-            let val = colMap[col.id] ?? .null
+            let val = colMap[col.id]?.value ?? .null
             if case .geoBounds = col.type {
                 let names = Self.selectColumnNames(for: col)
                 insertCols.append(contentsOf: names)
@@ -2185,50 +2582,6 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                 .double(box.minLon),
                 .double(box.maxLon),
             ])
-        }
-    }
-
-    private func applyNestedSideInstruction(
-        on db: SQLiteHandle,
-        tenantId: UUID,
-        scopeKey: String,
-        defaultActorHash: Int64,
-        instruction: WireV2Instruction
-    ) throws {
-        switch instruction {
-        case .setLink(let linkId, let lhs, let rhs, let rhsTypeId, let hlc, let linkActor):
-            guard let link = manifest.link(tableId: linkId) else { return }
-            try applySetLink(
-                on: db, tenantId: tenantId, link: link,
-                lhs: lhs, rhs: rhs, rhsType: manifest.rhsTypeName(for: rhsTypeId),
-                scopeKey: scopeKey, hlc: hlc,
-                actorHash: linkActor != 0 ? Int64(linkActor) : defaultActorHash
-            )
-        case .linkListInsert(let linkId, let globalId, let lhs, let rhs, let rhsTypeId, let ord, let hlc, let linkActor):
-            guard let link = manifest.link(tableId: linkId) else { return }
-            try applyLinkListInsert(
-                on: db, tenantId: tenantId, link: link,
-                globalId: globalId, lhs: lhs, rhs: rhs, rhsType: manifest.rhsTypeName(for: rhsTypeId),
-                scopeKey: scopeKey, ord: ord, hlc: hlc,
-                actorHash: linkActor != 0 ? Int64(linkActor) : defaultActorHash
-            )
-        case .unionUpsert(let unionId, let globalId, let caseTag, let hlc, let uActor, let cols):
-            guard let u = manifest.union(tableId: unionId) else { return }
-            try applyUnionUpsert(
-                on: db, tenantId: tenantId, unionDesc: u,
-                globalId: globalId, scopeKey: scopeKey, caseTag: caseTag,
-                columns: cols, hlc: hlc,
-                actorHash: uActor != 0 ? Int64(uActor) : defaultActorHash
-            )
-        case .geoListReplace(let geoId, let parentId, let hlc, let gActor, let boxes):
-            guard let g = manifest.geoList(tableId: geoId) else { return }
-            try applyGeoListReplace(
-                on: db, tenantId: tenantId, geo: g,
-                parentId: parentId, scopeKey: scopeKey, boxes: boxes,
-                hlc: hlc, actorHash: gActor != 0 ? Int64(gActor) : defaultActorHash
-            )
-        default:
-            break
         }
     }
 

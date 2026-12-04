@@ -425,7 +425,7 @@ final class SyncV2SQLiteBackendTests: XCTestCase {
             tenantId: tenant, txId: 2, scopeKey: scopeA, txHLC: h2, originActor: 10,
             instructions: [
                 .setLink(linkTableId: 10, lhs: roomA, rhs: parent2, rhsTypeId: 1, hlc: h2, actorHash: 10),
-                .linkListMove(linkTableId: 11, globalId: link1, lhs: roomA, newOrd: "0", hlc: h2, actorHash: 10),
+                .linkListMove(linkTableId: 11, globalId: link1, lhs: roomA, newOrd: "1", hlc: h2, actorHash: 10),
             ]
         ))
         _ = try await backend.applyUploadTransaction(SyncV2UploadRequest(
@@ -509,7 +509,7 @@ final class SyncV2SQLiteBackendTests: XCTestCase {
         }
         XCTAssertEqual(roomCountVal, 2)
         XCTAssertEqual(setLinkTarget, parent2)
-        XCTAssertEqual(linkListOrder, [link1, link2], "LinkListMove to ord '0' must place link1 before link2 ('B')")
+        XCTAssertEqual(linkListOrder, [link1, link2], "LinkListMove to ord '1' must place link1 before link2 ('B')")
 
         // Scope Move: update roomA's scopeKey from scopeA -> scopeC!
         let scopeC = "room:C"
@@ -646,5 +646,195 @@ final class SyncV2SQLiteBackendTests: XCTestCase {
         guard case .nack(99, .policy, _) = skewRes else {
             return XCTFail("Expected NACK(.policy) for future clock skew, got \(skewRes)")
         }
+    }
+
+    // MARK: - Verifier Audit Regressions (#44 Findings 1-5)
+
+    func testAuditRegressions_CrossScopeIsolationHLCPoisoningOmittedColsScopeInstrsAndLinkListResurrection() async throws {
+        let baseMs = HLCClock.systemUnixMs()
+        let backend = try SQLiteSyncV2Backend(path: ":memory:", manifest: makeTestManifest())
+        defer { Task { await backend.close() } }
+
+        let tenant = UUID()
+        let victimScope = "room:secret"
+        let attackerScope = "room:attacker"
+        let victimId = UUID()
+        let linkId = UUID()
+        let msgId = UUID()
+        let unionId = UUID()
+
+        let h10 = makeHLC(baseMs + 10)
+        let h15 = makeHLC(baseMs + 15)
+        let h18 = makeHLC(baseMs + 18)
+        let h20 = makeHLC(baseMs + 20)
+
+        // Seed victim row + links + union + geolist in room:secret
+        let seed = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 1, scopeKey: victimScope, txHLC: h10, originActor: 1,
+            instructions: [
+                .insertObject(tableId: 1, globalId: victimId, hlc: h10, actorHash: 1, columns: [
+                    WireV2ColumnUpdate(colId: 1, value: .string("sec-1"), colHLC: h10, actorHash: 1),
+                    WireV2ColumnUpdate(colId: 2, value: .string("Top Secret"), colHLC: h10, actorHash: 1),
+                    WireV2ColumnUpdate(colId: 3, value: .int64(777), colHLC: h10, actorHash: 1),
+                ]),
+                .setLink(linkTableId: 10, lhs: victimId, rhs: msgId, rhsTypeId: 2, hlc: h10, actorHash: 1),
+                .linkListInsert(linkTableId: 11, globalId: linkId, lhs: victimId, rhs: msgId, rhsTypeId: 2, ord: "A", hlc: h10, actorHash: 1),
+                .unionUpsert(unionTableId: 20, globalId: unionId, caseTag: "priv", hlc: h10, actorHash: 1, columns: [
+                    WireV2ColumnUpdate(colId: 1, value: .string("secret-url"), colHLC: h10, actorHash: 1)
+                ]),
+                .geoListReplace(geoTableId: 12, parentId: victimId, hlc: h10, actorHash: 1, boxes: [
+                    GeoBoundsValue(minLat: 1, maxLat: 2, minLon: 3, maxLon: 4)
+                ]),
+            ]
+        ))
+        guard case .ack = seed else { return XCTFail("Seed failed: \(seed)") }
+
+        // Finding #1: Cross-scope steal, update, erase, insert-teleport, side-table tamper, and CAS read oracle ALL blocked!
+        let stealAttempt = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 2, scopeKey: attackerScope, txHLC: h20, originActor: 9,
+            instructions: [
+                .updateColumns(tableId: 1, globalId: victimId, columns: [
+                    WireV2ColumnUpdate(colId: 0, value: .string(attackerScope), colHLC: h20, actorHash: 9)
+                ])
+            ]
+        ))
+        guard case .nack(2, .policy, _) = stealAttempt else {
+            return XCTFail("Expected NACK(.policy) on cross-scope steal, got \(stealAttempt)")
+        }
+
+        let crossErase = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 3, scopeKey: attackerScope, txHLC: h20, originActor: 9,
+            instructions: [.eraseObject(tableId: 1, globalId: victimId, deletedHLC: h20, actorHash: 9)]
+        ))
+        guard case .nack(3, .policy, _) = crossErase else {
+            return XCTFail("Expected NACK(.policy) on cross-scope erase, got \(crossErase)")
+        }
+
+        let crossTeleport = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 4, scopeKey: attackerScope, txHLC: h20, originActor: 9,
+            instructions: [
+                .insertObject(tableId: 1, globalId: victimId, hlc: h20, actorHash: 9, columns: [
+                    WireV2ColumnUpdate(colId: 2, value: .string("hijacked"), colHLC: h20, actorHash: 9)
+                ])
+            ]
+        ))
+        guard case .nack(4, .policy, _) = crossTeleport else {
+            return XCTFail("Expected NACK(.policy) on cross-scope InsertObject teleport, got \(crossTeleport)")
+        }
+
+        let crossLink = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 5, scopeKey: attackerScope, txHLC: h20, originActor: 9,
+            instructions: [.setLink(linkTableId: 10, lhs: victimId, rhs: nil, rhsTypeId: 0, hlc: h20, actorHash: 9)]
+        ))
+        guard case .nack(5, .policy, _) = crossLink else {
+            return XCTFail("Expected NACK(.policy) on cross-scope SetLink, got \(crossLink)")
+        }
+
+        let crossUnion = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 6, scopeKey: attackerScope, txHLC: h20, originActor: 9,
+            instructions: [.unionUpsert(unionTableId: 20, globalId: unionId, caseTag: "pwn", hlc: h20, actorHash: 9, columns: [])]
+        ))
+        guard case .nack(6, .policy, _) = crossUnion else {
+            return XCTFail("Expected NACK(.policy) on cross-scope UnionUpsert, got \(crossUnion)")
+        }
+
+        let crossGeo = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 7, scopeKey: attackerScope, txHLC: h20, originActor: 9,
+            instructions: [.geoListReplace(geoTableId: 12, parentId: victimId, hlc: h20, actorHash: 9, boxes: [])]
+        ))
+        guard case .nack(7, .policy, _) = crossGeo else {
+            return XCTFail("Expected NACK(.policy) on cross-scope GeoListReplace, got \(crossGeo)")
+        }
+
+        // CAS read oracle probe for TRUE value (777) in victimScope from attackerScope MUST fail with casConflict (same as missing row!)
+        let casProbe = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 8, scopeKey: attackerScope, txHLC: h20, originActor: 9,
+            instructions: [.assertCondition(tableId: 1, globalId: victimId, colId: 3, expectedValue: .int64(777))]
+        ))
+        guard case .nack(8, .casConflict, _) = casProbe else {
+            return XCTFail("Expected NACK(.casConflict) blocking cross-scope CAS oracle, got \(casProbe)")
+        }
+
+        // Finding #2: Per-column/per-instruction HLC future poisoning & bit-63 corruption rejected even with valid txHLC!
+        let year3000HLC = makeHLC(baseMs + 10_000_000)
+        let poisonedCol = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 9, scopeKey: victimScope, txHLC: h20, originActor: 1,
+            instructions: [
+                .updateColumns(tableId: 1, globalId: victimId, columns: [
+                    WireV2ColumnUpdate(colId: 2, value: .string("bricked"), colHLC: year3000HLC, actorHash: 1)
+                ])
+            ]
+        ))
+        guard case .nack(9, .policy, _) = poisonedCol else {
+            return XCTFail("Expected NACK(.policy) for poisoned future colHLC, got \(poisonedCol)")
+        }
+
+        let bit63HLC = HLC(rawValue: (UInt64(1) << 63) | h20.rawValue)
+        let poisonedErase = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 10, scopeKey: victimScope, txHLC: h20, originActor: 1,
+            instructions: [.eraseObject(tableId: 1, globalId: victimId, deletedHLC: bit63HLC, actorHash: 1)]
+        ))
+        guard case .nack(10, .policy, _) = poisonedErase else {
+            return XCTFail("Expected NACK(.policy) for bit-63-set deletedHLC, got \(poisonedErase)")
+        }
+
+        // Finding #3: Non-resurrecting InsertObject with omitted column MUST NOT stomp live col 3 (`777`) with NULL!
+        let partialInsert = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 11, scopeKey: victimScope, txHLC: h20, originActor: 2,
+            instructions: [
+                .insertObject(tableId: 1, globalId: victimId, hlc: h20, actorHash: 2, columns: [
+                    WireV2ColumnUpdate(colId: 2, value: .string("Updated Title"), colHLC: h20, actorHash: 2)
+                ])
+            ]
+        ))
+        guard case .ack = partialInsert else { return XCTFail("Expected ACK, got \(partialInsert)") }
+        let snap3 = try await backend.subscribeOrCatchUp(SyncV2SubscribeRequest(tenantId: tenant, scopeKey: victimScope, clientSeq: 0))
+        guard case .snapshotBootstrap(let s3) = snap3,
+              let victimInstr = s3.chunks.flatMap({ $0 }).first(where: { if case .insertObject(1, victimId, _, _, _) = $0 { return true }; return false }),
+              case .insertObject(1, victimId, _, _, let vCols) = victimInstr else {
+            return XCTFail("Expected victim row intact")
+        }
+        let vMap = Dictionary(uniqueKeysWithValues: vCols.map { ($0.colId, $0.value) })
+        XCTAssertEqual(vMap[2], .string("Updated Title"))
+        XCTAssertEqual(vMap[3], .int64(777), "Omitted col 3 in InsertObject must NOT stomp existing live column with NULL")
+
+        // Finding #4: Client-uploaded ScopeEnter & ScopeExit rejected with NACK(.policy)
+        let rawScopeExit = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 12, scopeKey: victimScope, txHLC: h20, originActor: 1,
+            instructions: [.scopeExit(tableId: 1, globalId: victimId, toScope: attackerScope, exitHLC: h20, actorHash: 1)]
+        ))
+        guard case .nack(12, .policy, _) = rawScopeExit else {
+            return XCTFail("Expected NACK(.policy) for client-uploaded ScopeExit, got \(rawScopeExit)")
+        }
+        let rawScopeEnter = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 13, scopeKey: attackerScope, txHLC: h20, originActor: 1,
+            instructions: [.scopeEnter(tableId: 1, globalId: UUID(), fromScope: victimScope, enterHLC: h20, actorHash: 1, columns: [], subInstructions: [])]
+        ))
+        guard case .nack(13, .policy, _) = rawScopeEnter else {
+            return XCTFail("Expected NACK(.policy) for client-uploaded ScopeEnter, got \(rawScopeEnter)")
+        }
+
+        // Finding #5: LinkListInsert(h10) -> Move(h20, ord="Z") -> Erase(h15) -> Resurrect Insert(h18, ord="M")
+        // MUST adopt ord="M" and _hlc=h18 (never resurrecting stale pre-delete ord="Z"!)
+        _ = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 14, scopeKey: victimScope, txHLC: h20, originActor: 1,
+            instructions: [.linkListMove(linkTableId: 11, globalId: linkId, lhs: victimId, newOrd: "Z", hlc: h20, actorHash: 1)]
+        ))
+        _ = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 15, scopeKey: victimScope, txHLC: h15, originActor: 1,
+            instructions: [.linkListErase(linkTableId: 11, globalId: linkId, lhs: victimId, deletedHLC: h15, actorHash: 1)]
+        ))
+        _ = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 16, scopeKey: victimScope, txHLC: h18, originActor: 1,
+            instructions: [.linkListInsert(linkTableId: 11, globalId: linkId, lhs: victimId, rhs: msgId, rhsTypeId: 2, ord: "M", hlc: h18, actorHash: 1)]
+        ))
+        let snap5 = try await backend.subscribeOrCatchUp(SyncV2SubscribeRequest(tenantId: tenant, scopeKey: victimScope, clientSeq: 0))
+        guard case .snapshotBootstrap(let s5) = snap5,
+              let linkInstr = s5.chunks.flatMap({ $0 }).first(where: { if case .linkListInsert(11, linkId, _, _, _, _, _, _) = $0 { return true }; return false }),
+              case .linkListInsert(11, linkId, victimId, msgId, _, let resOrd, let resHLC, _) = linkInstr else {
+            return XCTFail("Expected resurrected linkListInsert")
+        }
+        XCTAssertEqual(resOrd, "M", "Resurrected LinkList row must adopt new ord 'M', not stale pre-delete 'Z'")
+        XCTAssertEqual(resHLC, h18)
     }
 }
