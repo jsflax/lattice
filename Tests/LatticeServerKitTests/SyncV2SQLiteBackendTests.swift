@@ -836,5 +836,70 @@ final class SyncV2SQLiteBackendTests: XCTestCase {
         }
         XCTAssertEqual(resOrd, "M", "Resurrected LinkList row must adopt new ord 'M', not stale pre-delete 'Z'")
         XCTAssertEqual(resHLC, h18)
+
+        // #51 Backend regressions: empty scopeKey, empty/non-string colId==0, and duplicate colId==0 max-HLC consistency
+        let emptyUploadScope = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 17, scopeKey: "", txHLC: h20, originActor: 1,
+            instructions: [
+                .insertObject(tableId: 1, globalId: UUID(), hlc: h20, actorHash: 1, columns: [
+                    WireV2ColumnUpdate(colId: 1, value: .string("x"), colHLC: h20, actorHash: 1)
+                ])
+            ]
+        ))
+        guard case .nack(17, .policy, _) = emptyUploadScope else {
+            return XCTFail("Expected NACK(.policy) for empty request.scopeKey, got \(emptyUploadScope)")
+        }
+
+        let emptyCol0Insert = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 18, scopeKey: attackerScope, txHLC: h20, originActor: 2,
+            instructions: [
+                .insertObject(tableId: 1, globalId: UUID(), hlc: h20, actorHash: 2, columns: [
+                    WireV2ColumnUpdate(colId: 0, value: .string(""), colHLC: h20, actorHash: 2)
+                ])
+            ]
+        ))
+        guard case .nack(18, .policy, _) = emptyCol0Insert else {
+            return XCTFail("Expected NACK(.policy) for empty colId==0 on InsertObject, got \(emptyCol0Insert)")
+        }
+
+        let emptyCol0Update = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 19, scopeKey: victimScope, txHLC: h20, originActor: 1,
+            instructions: [
+                .updateColumns(tableId: 1, globalId: victimId, columns: [
+                    WireV2ColumnUpdate(colId: 0, value: .string(""), colHLC: h20, actorHash: 1)
+                ])
+            ]
+        ))
+        guard case .nack(19, .policy, _) = emptyCol0Update else {
+            return XCTFail("Expected NACK(.policy) for empty colId==0 on UpdateColumns, got \(emptyCol0Update)")
+        }
+
+        let nonStringCol0 = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 20, scopeKey: victimScope, txHLC: h20, originActor: 1,
+            instructions: [
+                .updateColumns(tableId: 1, globalId: victimId, columns: [
+                    WireV2ColumnUpdate(colId: 0, value: .int64(42), colHLC: h20, actorHash: 1)
+                ])
+            ]
+        ))
+        guard case .nack(20, .schema, _) = nonStringCol0 else {
+            return XCTFail("Expected NACK(.schema) for non-string colId==0, got \(nonStringCol0)")
+        }
+
+        // Duplicate colId==0 on brand-new InsertObject MUST resolve by max HLCStamp (matching applyInsertObject),
+        // so [colId 0 = attackerScope @ h10, colId 0 = victimScope @ h20] is rejected by Phase A!
+        let dupCol0NewInsert = try await backend.applyUploadTransaction(SyncV2UploadRequest(
+            tenantId: tenant, txId: 21, scopeKey: attackerScope, txHLC: h20, originActor: 2,
+            instructions: [
+                .insertObject(tableId: 1, globalId: UUID(), hlc: h20, actorHash: 2, columns: [
+                    WireV2ColumnUpdate(colId: 0, value: .string(attackerScope), colHLC: h10, actorHash: 2),
+                    WireV2ColumnUpdate(colId: 0, value: .string(victimScope), colHLC: h20, actorHash: 2),
+                    WireV2ColumnUpdate(colId: 1, value: .string("smuggled"), colHLC: h20, actorHash: 2),
+                ])
+            ]
+        ))
+        guard case .nack(21, .policy, _) = dupCol0NewInsert else {
+            return XCTFail("Expected NACK(.policy) rejecting duplicate colId==0 max-HLC scope mismatch on new InsertObject, got \(dupCol0NewInsert)")
+        }
     }
 }

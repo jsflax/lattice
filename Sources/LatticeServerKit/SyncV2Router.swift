@@ -1012,34 +1012,42 @@ internal actor SyncV2Connection {
             await sendNack(requestId: requestId, txId: txId, scopeKey: scopeKey, code: .auth, message: "authentication expired")
             return
         }
+        guard !scopeKey.isEmpty else {
+            await sendNack(requestId: requestId, txId: txId, scopeKey: scopeKey, code: .policy, message: "scopeKey must not be empty")
+            return
+        }
 
-        // Collect all scopes touched by this upload (primary scope + any secondary scope move targets/sources)
-        // so cross-scope writes cannot smuggle data across unauthorized scopes.
+        // Collect EVERY scope touched by this upload (primary scope + every colId 0 entry + scope move fields)
+        // so duplicate or empty colId 0 entries can never smuggle rows into unauthorized scopes.
         var requiredWriteScopes: [String] = [scopeKey]
         var seenScopes: Set<String> = [scopeKey]
         for instr in instructions {
             switch instr {
             case .insertObject(_, _, _, _, let cols), .updateColumns(_, _, let cols):
-                if let col = cols.first(where: { $0.colId == 0 }),
-                   case .string(let targetScope) = col.value,
-                   !targetScope.isEmpty,
-                   seenScopes.insert(targetScope).inserted {
-                    requiredWriteScopes.append(targetScope)
+                for col in cols where col.colId == 0 {
+                    guard case .string(let targetScope) = col.value, !targetScope.isEmpty else {
+                        await sendNack(
+                            requestId: requestId,
+                            txId: txId,
+                            scopeKey: scopeKey,
+                            code: .policy,
+                            message: "scope_key (colId 0) must be a non-empty string"
+                        )
+                        return
+                    }
+                    if seenScopes.insert(targetScope).inserted {
+                        requiredWriteScopes.append(targetScope)
+                    }
                 }
-            case .scopeEnter(_, _, let fromScope, _, _, let cols, _):
-                if !fromScope.isEmpty, seenScopes.insert(fromScope).inserted {
-                    requiredWriteScopes.append(fromScope)
-                }
-                if let col = cols.first(where: { $0.colId == 0 }),
-                   case .string(let targetScope) = col.value,
-                   !targetScope.isEmpty,
-                   seenScopes.insert(targetScope).inserted {
-                    requiredWriteScopes.append(targetScope)
-                }
-            case .scopeExit(_, _, let toScope, _, _):
-                if !toScope.isEmpty, seenScopes.insert(toScope).inserted {
-                    requiredWriteScopes.append(toScope)
-                }
+            case .scopeEnter, .scopeExit:
+                await sendNack(
+                    requestId: requestId,
+                    txId: txId,
+                    scopeKey: scopeKey,
+                    code: .policy,
+                    message: "ScopeEnter and ScopeExit are server-synthesized"
+                )
+                return
             default:
                 break
             }

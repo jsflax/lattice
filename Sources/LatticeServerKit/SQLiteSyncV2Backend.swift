@@ -1019,6 +1019,10 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
     public func applyUploadTransaction(
         _ request: SyncV2UploadRequest
     ) async throws -> SyncV2UploadResult {
+        guard !request.scopeKey.isEmpty else {
+            return .nack(txId: request.txId, code: .policy, reason: "scopeKey must not be empty")
+        }
+
         // 1. Validate schema references (fail fast with NACK(.schema)).
         if let schemaErr = validateInstructionSchema(request.instructions) {
             return .nack(txId: request.txId, code: .schema, reason: schemaErr)
@@ -1259,10 +1263,12 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
             var previousScopes: [String: String] = [:]
             for instr in request.instructions {
                 switch instr {
-                case .insertObject(let tableId, let globalId, _, _, let cols):
+                case .insertObject(let tableId, let globalId, _, let rowActor, let cols):
                     guard let model = manifest.model(tableId: tableId) else {
                         throw SQLiteSyncV2Error.unknownTableId(tableId)
                     }
+                    let effectiveActor = rowActor != 0 ? rowActor : request.originActor
+                    let explicitScope = try Self.extractScopeKey(from: cols, defaultActorHash: effectiveActor)
                     if let existing = try fetchExistingRowScope(
                         on: writerDB,
                         model: model,
@@ -1276,21 +1282,22 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                         }
                         if existing.isAlive {
                             previousScopes["\(tableId):\(globalId.uuidString)"] = existing.scopeKey
-                        } else if let explicitScope = Self.extractScopeKey(from: cols), explicitScope != request.scopeKey {
+                        } else if let explicitScope, explicitScope != request.scopeKey {
                             throw PolicyViolationInternalError(
                                 reason: "Resurrecting InsertObject scope_key '\(explicitScope)' must match upload scope '\(request.scopeKey)'"
                             )
                         }
-                    } else if let explicitScope = Self.extractScopeKey(from: cols), explicitScope != request.scopeKey {
+                    } else if let explicitScope, explicitScope != request.scopeKey {
                         throw PolicyViolationInternalError(
                             reason: "InsertObject scope_key '\(explicitScope)' must match upload scope '\(request.scopeKey)'"
                         )
                     }
 
-                case .updateColumns(let tableId, let globalId, _):
+                case .updateColumns(let tableId, let globalId, let cols):
                     guard let model = manifest.model(tableId: tableId) else {
                         throw SQLiteSyncV2Error.unknownTableId(tableId)
                     }
+                    _ = try Self.extractScopeKey(from: cols, defaultActorHash: request.originActor)
                     if let existing = try fetchExistingRowScope(
                         on: writerDB,
                         model: model,
@@ -1428,10 +1435,11 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                     guard let model = manifest.model(tableId: tableId) else {
                         throw SQLiteSyncV2Error.unknownTableId(tableId)
                     }
-                    let effectiveScope = Self.extractScopeKey(from: columns) ?? request.scopeKey
                     let effectiveHLC = rowHLC.rawValue != 0 ? rowHLC : request.txHLC
                     let effectiveActor = rowActor != 0 ? rowActor : request.originActor
-                    let oldScope = previousScopes["\(tableId):\(globalId.uuidString)"]
+                    let effectiveScope = try Self.extractScopeKey(from: columns, defaultActorHash: effectiveActor) ?? request.scopeKey
+                    let rowKey = "\(tableId):\(globalId.uuidString)"
+                    let oldScope = previousScopes[rowKey]
 
                     try applyInsertObject(
                         on: writerDB,
@@ -1444,14 +1452,16 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                         columns: columns
                     )
 
-                    if let oldScope, oldScope != effectiveScope,
-                       let currentScope = try fetchExistingLiveScope(
-                           on: writerDB,
-                           model: model,
-                           tenantId: request.tenantId,
-                           globalId: globalId
-                       ),
-                       currentScope == effectiveScope {
+                    let currentScope = try fetchExistingLiveScope(
+                        on: writerDB,
+                        model: model,
+                        tenantId: request.tenantId,
+                        globalId: globalId
+                    )
+                    if let currentScope {
+                        previousScopes[rowKey] = currentScope
+                    }
+                    if let oldScope, oldScope != effectiveScope, currentScope == effectiveScope {
                         try migrateOwnedSideTablesScope(
                             on: writerDB,
                             tenantId: request.tenantId,
@@ -1470,7 +1480,8 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                     guard let model = manifest.model(tableId: tableId) else {
                         throw SQLiteSyncV2Error.unknownTableId(tableId)
                     }
-                    let oldScope = previousScopes["\(tableId):\(globalId.uuidString)"]
+                    let rowKey = "\(tableId):\(globalId.uuidString)"
+                    let oldScope = previousScopes[rowKey]
                     try applyUpdateColumns(
                         on: writerDB,
                         tenantId: request.tenantId,
@@ -1487,6 +1498,7 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                            globalId: globalId
                        ),
                        newScope != oldScope {
+                        previousScopes[rowKey] = newScope
                         try migrateOwnedSideTablesScope(
                             on: writerDB,
                             tenantId: request.tenantId,
@@ -2251,6 +2263,9 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
                 guard case .string(let newScope) = upd.value else {
                     throw SQLiteSyncV2Error.typeMismatch(column: "scope_key", expected: "string", got: upd.value)
                 }
+                guard !newScope.isEmpty else {
+                    throw PolicyViolationInternalError(reason: "scope_key (colId 0) must not be empty")
+                }
                 existing.scopeKey = newScope
                 existing.colHLCs.set(incoming, at: 0)
             } else {
@@ -2974,12 +2989,27 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
         uuid.uuidString.lowercased()
     }
 
-    private static func extractScopeKey(from columns: [WireV2ColumnUpdate]) -> String? {
-        guard let col = columns.first(where: { $0.colId == 0 }),
-              case .string(let s) = col.value else {
-            return nil
+    private static func extractScopeKey(
+        from columns: [WireV2ColumnUpdate],
+        defaultActorHash: UInt32
+    ) throws -> String? {
+        var best: (scope: String, stamp: HLCStamp)?
+        for col in columns where col.colId == 0 {
+            guard case .string(let s) = col.value else {
+                throw SQLiteSyncV2Error.typeMismatch(column: "scope_key", expected: "string", got: col.value)
+            }
+            guard !s.isEmpty else {
+                throw PolicyViolationInternalError(reason: "scope_key (colId 0) must not be empty")
+            }
+            let actor = col.actorHash != 0 ? col.actorHash : defaultActorHash
+            let stamp = HLCStamp(hlc: col.colHLC, actorHash: actor)
+            if let prev = best {
+                if stamp > prev.stamp { best = (s, stamp) }
+            } else {
+                best = (s, stamp)
+            }
         }
-        return s
+        return best?.scope
     }
 
     private static func selectColumnNames(for col: LatticeColumnDescriptor) -> [String] {

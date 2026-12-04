@@ -991,13 +991,136 @@ final class SyncV2RouterE2ETests: XCTestCase {
                             await client.close(); return
                         }
 
-                        // Confirm victim row in room:secret is 100% untouched!
+                        // Seed attacker's own legitimate row in room:attacker, then test #51 regressions:
+                        // duplicate colId==0 smuggling, empty colId==0, non-string colId==0, and empty scopeKey!
+                        let attackerRowId = UUID()
+                        let hNext = HLC(physicalMs: hNow.physicalMs, logical: hNow.logical + 1)
+                        try await client.send(WireV2Frame(
+                            requestId: 5,
+                            payload: .uploadTx(
+                                txId: 13, scopeKey: "room:attacker", txHLC: hNow, originActor: 9,
+                                instructions: [
+                                    .insertObject(tableId: 1, globalId: attackerRowId, hlc: hNow, actorHash: 9, columns: [
+                                        WireV2ColumnUpdate(colId: 1, value: .string("AttackerRow"), colHLC: hNow, actorHash: 9)
+                                    ])
+                                ]
+                            )
+                        ))
+                        let ackSeed = try await client.nextFrame()
+                        guard case .ack(13, "room:attacker", _, _) = ackSeed.payload else {
+                            XCTFail("Expected ACK seeding attacker's own row, got \(ackSeed)")
+                            await client.close(); return
+                        }
+
+                        // #51 Repro 1: Duplicate colId==0 smuggling via UpdateColumns
+                        // ([colId 0 = "room:attacker" @ hNow, colId 0 = "room:secret" @ hNext]) MUST be denied with .auth!
+                        try await client.send(WireV2Frame(
+                            requestId: 6,
+                            payload: .uploadTx(
+                                txId: 14, scopeKey: "room:attacker", txHLC: hNext, originActor: 9,
+                                instructions: [
+                                    .updateColumns(tableId: 1, globalId: attackerRowId, columns: [
+                                        WireV2ColumnUpdate(colId: 0, value: .string("room:attacker"), colHLC: hNow, actorHash: 9),
+                                        WireV2ColumnUpdate(colId: 0, value: .string("room:secret"), colHLC: hNext, actorHash: 9),
+                                    ])
+                                ]
+                            )
+                        ))
+                        let nackDupUpdate = try await client.nextFrame()
+                        guard case .nack(14, "room:attacker", .auth, _, 0) = nackDupUpdate.payload else {
+                            XCTFail("Expected NACK(.auth) blocking duplicate colId==0 UpdateColumns smuggling, got \(nackDupUpdate)")
+                            await client.close(); return
+                        }
+
+                        // #51 Repro 2: Duplicate colId==0 smuggling via InsertObject MUST be denied with .auth!
+                        try await client.send(WireV2Frame(
+                            requestId: 7,
+                            payload: .uploadTx(
+                                txId: 15, scopeKey: "room:attacker", txHLC: hNext, originActor: 9,
+                                instructions: [
+                                    .insertObject(tableId: 1, globalId: attackerRowId, hlc: hNext, actorHash: 9, columns: [
+                                        WireV2ColumnUpdate(colId: 0, value: .string("room:attacker"), colHLC: hNow, actorHash: 9),
+                                        WireV2ColumnUpdate(colId: 0, value: .string("room:secret"), colHLC: hNext, actorHash: 9),
+                                    ])
+                                ]
+                            )
+                        ))
+                        let nackDupInsert = try await client.nextFrame()
+                        guard case .nack(15, "room:attacker", .auth, _, 0) = nackDupInsert.payload else {
+                            XCTFail("Expected NACK(.auth) blocking duplicate colId==0 InsertObject smuggling, got \(nackDupInsert)")
+                            await client.close(); return
+                        }
+
+                        // #51 Repro 3: Empty-string colId==0 MUST be rejected with NACK(.policy)!
+                        try await client.send(WireV2Frame(
+                            requestId: 8,
+                            payload: .uploadTx(
+                                txId: 16, scopeKey: "room:attacker", txHLC: hNext, originActor: 9,
+                                instructions: [
+                                    .updateColumns(tableId: 1, globalId: attackerRowId, columns: [
+                                        WireV2ColumnUpdate(colId: 0, value: .string(""), colHLC: hNext, actorHash: 9)
+                                    ])
+                                ]
+                            )
+                        ))
+                        let nackEmptyCol0 = try await client.nextFrame()
+                        guard case .nack(16, "room:attacker", .policy, _, 0) = nackEmptyCol0.payload else {
+                            XCTFail("Expected NACK(.policy) rejecting empty colId==0, got \(nackEmptyCol0)")
+                            await client.close(); return
+                        }
+
+                        // #51 Repro 4: Non-string colId==0 MUST be rejected with NACK(.policy)!
+                        try await client.send(WireV2Frame(
+                            requestId: 9,
+                            payload: .uploadTx(
+                                txId: 17, scopeKey: "room:attacker", txHLC: hNext, originActor: 9,
+                                instructions: [
+                                    .updateColumns(tableId: 1, globalId: attackerRowId, columns: [
+                                        WireV2ColumnUpdate(colId: 0, value: .int64(999), colHLC: hNext, actorHash: 9)
+                                    ])
+                                ]
+                            )
+                        ))
+                        let nackNonStringCol0 = try await client.nextFrame()
+                        guard case .nack(17, "room:attacker", .policy, _, 0) = nackNonStringCol0.payload else {
+                            XCTFail("Expected NACK(.policy) rejecting non-string colId==0, got \(nackNonStringCol0)")
+                            await client.close(); return
+                        }
+
+                        // #51 Repro 5: Empty upload scopeKey MUST be rejected with NACK(.policy)!
+                        try await client.send(WireV2Frame(
+                            requestId: 10,
+                            payload: .uploadTx(
+                                txId: 18, scopeKey: "", txHLC: hNext, originActor: 9,
+                                instructions: [
+                                    .updateColumns(tableId: 1, globalId: attackerRowId, columns: [
+                                        WireV2ColumnUpdate(colId: 1, value: .string("x"), colHLC: hNext, actorHash: 9)
+                                    ])
+                                ]
+                            )
+                        ))
+                        let nackEmptyScope = try await client.nextFrame()
+                        guard case .nack(18, "", .policy, _, 0) = nackEmptyScope.payload else {
+                            XCTFail("Expected NACK(.policy) rejecting empty upload scopeKey, got \(nackEmptyScope)")
+                            await client.close(); return
+                        }
+
+                        // Confirm victim row in room:secret is 100% untouched (still only 1 row, no smuggled ScopeEnter)
+                        // and attackerRowId remains in room:attacker!
                         let secretSnap = try await backend.subscribeOrCatchUp(
                             SyncV2SubscribeRequest(tenantId: tenant, scopeKey: "room:secret", clientSeq: 0)
                         )
                         guard case .snapshotBootstrap(let snap) = secretSnap,
                               snap.chunks.flatMap({ $0 }).count == 1 else {
-                            XCTFail("Victim row in room:secret must remain intact")
+                            XCTFail("Victim row in room:secret must remain intact with no smuggled rows")
+                            await client.close(); return
+                        }
+                        let attackerSnap = try await backend.subscribeOrCatchUp(
+                            SyncV2SubscribeRequest(tenantId: tenant, scopeKey: "room:attacker", clientSeq: 0)
+                        )
+                        guard case .snapshotBootstrap(let aSnap) = attackerSnap,
+                              aSnap.chunks.flatMap({ $0 }).count == 1 else {
+                            XCTFail("Attacker row must remain in room:attacker")
                             await client.close(); return
                         }
 
