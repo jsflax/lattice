@@ -43,7 +43,7 @@ public struct SyncV2RouterConfiguration: Sendable {
     public var transientNackRetryAfterMs: UInt32
     /// WebSocket ping keepalive interval on authenticated sockets.
     public var websocketPingInterval: TimeAmount?
-    public var logger: Logger
+    public var logger: Logging.Logger
 
     public init(
         maxWireFrameBytes: Int = 16 * 1024 * 1024,
@@ -57,7 +57,7 @@ public struct SyncV2RouterConfiguration: Sendable {
         requireSubprotocol: Bool = false,
         transientNackRetryAfterMs: UInt32 = 250,
         websocketPingInterval: TimeAmount? = .seconds(30),
-        logger: Logger = Logger(label: "lattice.sync.v2.router")
+        logger: Logging.Logger = Logging.Logger(label: "lattice.sync.v2.router")
     ) {
         self.maxWireFrameBytes = max(WireV2Codec.headerSize, maxWireFrameBytes)
         self.maxUncompressedFrameBytes = min(

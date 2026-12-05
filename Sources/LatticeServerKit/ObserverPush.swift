@@ -2,6 +2,7 @@ import Foundation
 import Dispatch
 import Vapor
 import Lattice
+import Logging
 #if canImport(Combine)
 import Combine
 #endif
@@ -384,7 +385,7 @@ private enum PreparedPushPage: Sendable {
     /// channels ever seen. Dedupe observability (see `watcherOpenCount`).
     private var opensStarted: [String: Int] = [:]
 
-    private let log = Logger(label: "lattice.observer-push")
+    private let log = Logging.Logger(label: "lattice.observer-push")
     // Each scope below covers only a synchronous actor chunk, never an await.
     // Phase returns are call-site markers, not implicit ARC cleanup barriers.
     private let actorDiagnostics = ObserverActorDiagnostics.shared

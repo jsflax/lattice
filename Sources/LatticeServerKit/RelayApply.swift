@@ -1,6 +1,7 @@
 import Foundation
 import Vapor
 import Lattice
+import Logging
 import NIOConcurrencyHelpers
 
 // ============================================================================
@@ -53,7 +54,7 @@ import NIOConcurrencyHelpers
 /// Relay-wide log. Apply failures are reported here at `.warning` (retry) and
 /// `.error` (terminal), never swallowed — the incident's defining symptom was
 /// a frame disappearing with zero output.
-let relayLog = Logger(label: "lattice.relay")
+let relayLog = Logging.Logger(label: "lattice.relay")
 
 // MARK: - Apply policy
 

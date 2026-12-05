@@ -444,7 +444,7 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
     public let codec: WireV2Codec
     public let clock: HLCClock
     public let hub: SQLiteScopeHub
-    public let logger: Logger
+    public let logger: Logging.Logger
 
     private let writerDB: SQLiteHandle
     private let writerLock = NIOLock()
@@ -461,7 +461,7 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
         codec: WireV2Codec = WireV2Codec(),
         hub: SQLiteScopeHub = SQLiteScopeHub(),
         clock: HLCClock? = nil,
-        logger: Logger = Logger(label: "lattice.sqlite.backend")
+        logger: Logging.Logger = Logging.Logger(label: "lattice.sqlite.backend")
     ) throws {
         try manifest.validate()
         if !SQLiteHandle.isInMemoryPath(path) {
@@ -490,7 +490,7 @@ public final class SQLiteSyncV2Backend: SyncV2Backend, @unchecked Sendable {
         codec: WireV2Codec = WireV2Codec(),
         hub: SQLiteScopeHub = SQLiteScopeHub(),
         clock: HLCClock? = nil,
-        logger: Logger = Logger(label: "lattice.sqlite.backend")
+        logger: Logging.Logger = Logging.Logger(label: "lattice.sqlite.backend")
     ) throws {
         try self.init(
             path: fileURL.path,
