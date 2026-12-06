@@ -1,5 +1,30 @@
 # Changelog
 
+## [4.0.2] - 2026-12-05
+
+### Changed
+
+- Pin `LatticeCore` to published `4.0.5` (`3ca738f7`) across `Package.swift`,
+  `Package.resolved`, and strict wrapper bindings (`Scripts/wrapper-expected-bindings.json`).
+  Brings in never-reused `swift_lattice` identity (`4.0.2`), `LatticeCache::evict()`
+  re-entrancy safety (`4.0.3`), RAII `ctor_rollback_guard` constructor-unwind cleanup
+  (`4.0.4`), and Linux SQLite 3.45 test parity (`4.0.5`).
+
+## [4.0.1] - 2026-12-05
+
+### Fixed
+
+- Qualified `Logging.Logger` in `LatticeServerKit` to avoid ambiguity with
+  `LinuxCompat.Logger` on Linux.
+
+## [4.0.0] - 2026-12-04
+
+### Added
+
+- Sync v2 (`ScopedLattice`, `LocalHistoryMode`, Epoch 10 scoped storage, binary
+  `lattice.sync.v2` wire protocol, `LatticeServerKit` Sync v2 server/HLC support,
+  and `evictScope` lifecycle).
+
 ## [3.1.2] - 2026-11-14
 
 ### Fixed

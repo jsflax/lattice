@@ -76,7 +76,9 @@ let package = Package(
         // on a later same-path open instead of reusing an inactive listener.
         // 4.0.0 supplies Epoch 10 scoped storage, bounded AuditLog header ring,
         // `ScopedLattice` / `evict_scope`, and binary `lattice.sync.v2` (`synchronizer_v2`).
-        .package(url: "https://github.com/jsflax/LatticeCore.git", from: "4.0.0"),
+        // 4.0.5 adds never-reused swift_lattice identity, LatticeCache::evict()
+        // re-entrancy safety, RAII ctor rollback cleanup, and Linux SQLite 3.45 test parity.
+        .package(url: "https://github.com/jsflax/LatticeCore.git", from: "4.0.5"),
         .package(url: "https://github.com/swiftlang/swift-syntax.git", from: "603.0.0"),
         .package(
           url: "https://github.com/apple/swift-collections.git",
