@@ -19,9 +19,11 @@ struct AuditLogWireTests {
     private func withReplicas(_ body: (Lattice, Lattice) throws -> Void) throws {
         let prefix = "audit-wire-\(UUID().uuidString)"
         let sourceConfiguration = Lattice.Configuration(
-            fileURL: testTemporaryDirectory.appendingPathComponent("\(prefix)-source.sqlite"))
+            fileURL: testTemporaryDirectory.appendingPathComponent("\(prefix)-source.sqlite"),
+            localHistory: .fullAuditLog)
         let replicaConfiguration = Lattice.Configuration(
-            fileURL: testTemporaryDirectory.appendingPathComponent("\(prefix)-replica.sqlite"))
+            fileURL: testTemporaryDirectory.appendingPathComponent("\(prefix)-replica.sqlite"),
+            localHistory: .fullAuditLog)
         let source = try Lattice(AuditWireRecord.self, configuration: sourceConfiguration)
         defer { source.close(); try? Lattice.delete(for: sourceConfiguration) }
         let replica = try Lattice(AuditWireRecord.self, configuration: replicaConfiguration)

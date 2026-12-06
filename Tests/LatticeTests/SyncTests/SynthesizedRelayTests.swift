@@ -108,7 +108,7 @@ struct SynthesizedRelayTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let donor = try Lattice(SynthesizedRelayRecord.self,
-            configuration: .init(fileURL: root.appendingPathComponent("donor.sqlite")))
+            configuration: .init(fileURL: root.appendingPathComponent("donor.sqlite"), localHistory: .fullAuditLog))
         defer { donor.close() }
         for name in ["old edit", "old live row", "newly hydrated"] {
             try donor.add(SynthesizedRelayRecord(content: name))
@@ -130,7 +130,7 @@ struct SynthesizedRelayTests {
         let upload = try JSONSerialization.data(withJSONObject: ["kind": "auditLog", "auditLog": snapshots])
 
         let cloud = try Lattice(SynthesizedRelayRecord.self,
-            configuration: .init(fileURL: storage.appendingPathComponent("snapshot.sqlite")))
+            configuration: .init(fileURL: storage.appendingPathComponent("snapshot.sqlite"), localHistory: .fullAuditLog))
         defer { cloud.close() }
         _ = try cloud.receive(initialFrame)
         let edit = try #require(cloud.objects(SynthesizedRelayRecord.self).where { $0.globalId == rowIDs[0] }.first)

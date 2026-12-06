@@ -13,8 +13,8 @@ import Testing
 @Suite("Authoritative snapshot publication", .serialized)
 final class AuthoritativeSnapshotTests: BaseTest {
     @Test func completeAuditDatesRoundTripAndSnapshotPublicationIsTransactional() throws {
-        let source = try testLattice(AuthoritativeSnapshotDate.self)
-        let target = try testLattice(AuthoritativeSnapshotDate.self)
+        let source = try testFullAuditLattice(AuthoritativeSnapshotDate.self)
+        let target = try testFullAuditLattice(AuthoritativeSnapshotDate.self)
         let date = Date(timeIntervalSince1970: 1_788_921_763.083822)
         try source.add(AuthoritativeSnapshotDate(modifiedAt: date, expiresAt: .distantFuture))
         let initial = try JSONEncoder().encode(ServerSentEvent.auditLog(Array(source.eventsAfter(globalId: nil))))

@@ -190,7 +190,7 @@ struct ReceiveRecoveryTests {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         let source = try Lattice(SimpleSyncObject.self,
-                                 configuration: .init(fileURL: directory.appendingPathComponent("source.sqlite")))
+                                 configuration: .init(fileURL: directory.appendingPathComponent("source.sqlite"), localHistory: .fullAuditLog))
         defer { source.close() }
         try source.withTransaction {
             for value in 0..<120 {

@@ -306,7 +306,7 @@ private func poll(timeout: TimeInterval, _ predicate: @escaping @Sendable () -> 
 /// real UPDATE, exactly like a production channel that has never been fully
 /// acked). Returns the seeded audit entries, oldest first.
 private func seedSummary(_ url: URL, count: Int) throws -> (count: Int, tail: UUID?) {
-    let seed = try Lattice(for: [SimpleSyncObject.self], configuration: .init(fileURL: url))
+    let seed = try Lattice(for: [SimpleSyncObject.self], configuration: .init(fileURL: url, localHistory: .fullAuditLog))
     try seed.add(contentsOf: (0..<count).map { SimpleSyncObject(value: $0, floatValue: Float($0)) })
     let entries = Array(seed.eventsAfter(globalId: nil))
     return (entries.count, entries.last?.globalId)
@@ -316,7 +316,7 @@ private func seedSummary(_ url: URL, count: Int) throws -> (count: Int, tail: UU
 /// — exactly what a client uploads for a single new row.
 private func makeUploadEntries(donorPath: String, value: Int) throws -> [AuditLog] {
     let donor = try Lattice(for: [SimpleSyncObject.self],
-                            configuration: .init(fileURL: testTemporaryDirectory.appending(path: donorPath)))
+                            configuration: .init(fileURL: testTemporaryDirectory.appending(path: donorPath), localHistory: .fullAuditLog))
     let before = Array(donor.eventsAfter(globalId: nil)).last?.globalId
     try donor.add(SimpleSyncObject(value: value, floatValue: Float(value)))
     return Array(donor.eventsAfter(globalId: before))
@@ -326,7 +326,7 @@ private func makeUploadEntries(donorPath: String, value: Int) throws -> [AuditLo
 /// (apply_remote_changes commits in chunks of 50).
 private func makeUploadEntries(donorPath: String, count: Int) throws -> [AuditLog] {
     let donor = try Lattice(for: [SimpleSyncObject.self],
-                            configuration: .init(fileURL: testTemporaryDirectory.appending(path: donorPath)))
+                            configuration: .init(fileURL: testTemporaryDirectory.appending(path: donorPath), localHistory: .fullAuditLog))
     try donor.add(contentsOf: (0..<count).map { SimpleSyncObject(value: $0, floatValue: Float($0)) })
     return Array(donor.eventsAfter(globalId: nil))
 }

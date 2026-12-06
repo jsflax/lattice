@@ -89,7 +89,7 @@ private final class CatchUpFixture: @unchecked Sendable {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let expected: [UUID] = try {
                 let store = try Lattice(CatchUpCancellationRecord.self,
-                    configuration: .init(fileURL: root.appending(path: channel + ".sqlite")))
+                    configuration: .init(fileURL: root.appending(path: channel + ".sqlite"), localHistory: .fullAuditLog))
                 defer { store.close() }
                 try store.transaction {
                     for value in 0..<9 { try store.add(CatchUpCancellationRecord(value: value)) }

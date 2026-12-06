@@ -292,7 +292,7 @@ final class PushHarness: @unchecked Sendable {
     func coWriter(_ gid: String) throws -> Lattice {
         try FileManager.default.createDirectory(at: storageURL, withIntermediateDirectories: true)
         let file = channelFile(gid)
-        let configuration = Lattice.Configuration(fileURL: file)
+        let configuration = Lattice.Configuration(fileURL: file, localHistory: .fullAuditLog)
         let existedBeforeOpen = FileManager.default.fileExists(atPath: file.path)
         let started = ContinuousClock.now
         do {

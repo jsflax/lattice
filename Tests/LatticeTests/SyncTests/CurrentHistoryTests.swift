@@ -27,7 +27,7 @@ struct CurrentHistoryTests {
     private func database() throws -> (Lattice, URL) {
         let url = testTemporaryDirectory.appendingPathComponent("current-history-\(UUID()).sqlite")
         return (try Lattice(HistoryRoom.self, HistoryOwner.self, HistoryTool.self,
-                            configuration: .init(fileURL: url, busyTimeoutMs: 100)), url)
+                            configuration: .init(fileURL: url, busyTimeoutMs: 100, localHistory: .fullAuditLog)), url)
     }
 
     private func seed(_ db: Lattice) throws {
@@ -110,9 +110,9 @@ struct CurrentHistoryTests {
     @Test func typedUnionCaseAndPayloadSurviveLiveAndPrunedHistorySync() throws {
         let root = testTemporaryDirectory.appendingPathComponent("history-union-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let source = try Lattice(HistoryUnionRoom.self, configuration: .init(fileURL: root.appendingPathComponent("source.sqlite")))
-        let target = try Lattice(HistoryUnionRoom.self, configuration: .init(fileURL: root.appendingPathComponent("target.sqlite")))
-        let fresh = try Lattice(HistoryUnionRoom.self, configuration: .init(fileURL: root.appendingPathComponent("fresh.sqlite")))
+        let source = try Lattice(HistoryUnionRoom.self, configuration: .init(fileURL: root.appendingPathComponent("source.sqlite"), localHistory: .fullAuditLog))
+        let target = try Lattice(HistoryUnionRoom.self, configuration: .init(fileURL: root.appendingPathComponent("target.sqlite"), localHistory: .fullAuditLog))
+        let fresh = try Lattice(HistoryUnionRoom.self, configuration: .init(fileURL: root.appendingPathComponent("fresh.sqlite"), localHistory: .fullAuditLog))
         defer { source.close(); target.close(); fresh.close(); try? FileManager.default.removeItem(at: root) }
         let room = HistoryUnionRoom(); room.state = .waiting(reason: "First reason")
         try source.add(room)

@@ -24,9 +24,8 @@ final class DeleteCacheLockTests {
         let lookedUpIdentity = UnfairLock<Int64?>(initialState: nil)
         let worker = Thread {
             defer { workerExited.signal() }
-            guard beginLookup.wait(timeout: .now() + 10) == .success,
-                  let ref = otherBackend.asCxxLatticeRef else { return }
-            let resolved = Lattice(isolation: nil, ref: ref)
+            guard beginLookup.wait(timeout: .now() + 10) == .success else { return }
+            let resolved = Lattice._cached(backend: otherBackend)
             lookedUpIdentity.withLockUnchecked { $0 = resolved?.backend.identityHash }
             lookupFinished.signal()
         }
@@ -84,14 +83,11 @@ final class DeleteCacheLockTests {
         #expect(!FileManager.default.fileExists(atPath: config.fileURL.path))
         #expect(FileManager.default.fileExists(atPath: otherConfig.fileURL.path))
 
-        let firstRef = try #require(first.backend.asCxxLatticeRef)
-        let secondRef = try #require(second.backend.asCxxLatticeRef)
-        let otherRef = try #require(other.backend.asCxxLatticeRef)
-        let firstCachedIdentity = Lattice(isolation: nil, ref: firstRef)?.backend.identityHash
-        let secondCachedIdentity = Lattice(isolation: nil, ref: secondRef)?.backend.identityHash
+        let firstCachedIdentity = Lattice._cached(backend: first.backend)?.backend.identityHash
+        let secondCachedIdentity = Lattice._cached(backend: second.backend)?.backend.identityHash
         #expect(firstCachedIdentity == nil)
         #expect(secondCachedIdentity == nil)
-        let remaining = Lattice(isolation: nil, ref: otherRef)
+        let remaining = Lattice._cached(backend: other.backend)
         #expect(remaining?.backend.identityHash == other.backend.identityHash)
     }
 

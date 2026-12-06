@@ -62,7 +62,7 @@ struct ReadOnlyRelayTests {
         let root = testTemporaryDirectory.appending(path: "readonly-relay-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let file = root.appending(path: "source.sqlite")
-        let source = try Lattice(for: [SimpleSyncObject.self], configuration: .init(fileURL: file))
+        let source = try Lattice(for: [SimpleSyncObject.self], configuration: .init(fileURL: file, localHistory: .fullAuditLog))
         let first = SimpleSyncObject(value: 17, floatValue: 1.25)
         try source.add(first)
         let firstAudit = try #require(source.objects(AuditLog.self).first?.globalId)

@@ -19,7 +19,7 @@ struct CheckedNoHistoryBindingTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("fixture.sqlite")
-        let store = try Lattice(CheckedBindingRecord.self, configuration: .init(fileURL: url))
+        let store = try Lattice(CheckedBindingRecord.self, configuration: .init(fileURL: url, localHistory: .fullAuditLog))
         defer { store.close() }
         try body(store, url)
     }

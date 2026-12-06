@@ -1167,6 +1167,14 @@ public struct Lattice {
         self = resurrected
     }
 
+    /// Test seam for resolving a cached `Lattice` directly from a `Sendable`
+    /// `LatticeBackend` without crossing the `@testable` module boundary with
+    /// an existential-extension C++ foreign-reference optional (Swift 6.3).
+    internal static func _cached(backend: any LatticeBackend) -> Lattice? {
+        guard let ref = backend.asCxxLatticeRef else { return nil }
+        return Lattice(isolation: nil, ref: ref)
+    }
+
     /// Direct construction from an existing backend — bypasses the cache
     /// lookup. Does NOT register in the cache (callers that need trampoline
     /// resolution register explicitly; the resurrect path must not re-enter

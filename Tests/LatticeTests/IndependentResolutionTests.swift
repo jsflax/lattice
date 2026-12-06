@@ -44,8 +44,7 @@ class IndependentResolutionTests: BaseTest {
         #expect(first.configuration.busyTimeoutMs == 137)
         #expect(first.configuration.resultsTuning.generationTTLSeconds == 7)
         #expect(first.objects(IndependentResolutionItem.self).first?.name == "original")
-        let nativeRef = try #require(second.backend.asCxxLatticeRef)
-        #expect(Lattice(ref: nativeRef)?.backend.identityHash == second.backend.identityHash)
+        #expect(Lattice._cached(backend: second.backend)?.backend.identityHash == second.backend.identityHash)
         first.close()
         #expect(throws: (any Error).self) { _ = try first.storedSchemaVersion() }
         try writer.add(IndependentResolutionItem(name: "still writable"))
@@ -120,8 +119,7 @@ class IndependentResolutionTests: BaseTest {
         let stillCached = try #require(stillCachedValue)
         #expect(stillCached.backend.identityHash == original.backend.identityHash)
         // The pointer registry still resolves managed-object/trampoline identity.
-        let nativeRef = try #require(first.backend.asCxxLatticeRef)
-        #expect(Lattice(isolation: nil, ref: nativeRef)?.backend.identityHash == first.backend.identityHash)
+        #expect(Lattice._cached(backend: first.backend)?.backend.identityHash == first.backend.identityHash)
     }
 
     @Test func namedMemoryPreservesStorageIdentity() throws {

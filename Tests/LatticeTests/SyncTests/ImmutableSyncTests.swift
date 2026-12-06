@@ -61,10 +61,10 @@ final class ImmutableSyncTests: BaseTest {
     }
 
     @Test func donorAuditLogSnapshotWorksWithoutCustomSerialization() throws {
-        let donor = try testLattice(SimpleSyncObject.self)
+        let donor = try testFullAuditLattice(SimpleSyncObject.self)
         try donor.add(SimpleSyncObject(value: 7, floatValue: 0.5))
         let data = try JSONEncoder().encode(ServerSentEvent.auditLog(Array(donor.eventsAfter(globalId: nil))))
-        let receiver = try testLattice(SimpleSyncObject.self)
+        let receiver = try testFullAuditLattice(SimpleSyncObject.self)
         #expect(try receiver.receive(data, immutableTables: ["SimpleSyncObject"]).count == 1)
         #expect(receiver.objects(SimpleSyncObject.self).first?.value == 7)
     }

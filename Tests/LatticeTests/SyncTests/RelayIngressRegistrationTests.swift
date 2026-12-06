@@ -331,7 +331,8 @@ struct RelayIngressRegistrationTests {
         let storageURL = directory.appending(path: "relay")
         diagnostics.mark(.donorOpenBegin)
         let donor = try Lattice(SimpleSyncObject.self, configuration: .init(
-            fileURL: directory.appending(path: "donor.sqlite")))
+            fileURL: directory.appending(path: "donor.sqlite"),
+            localHistory: .fullAuditLog))
         diagnostics.mark(.donorOpenEnd)
         defer { donor.close() }
         var verifiedStore: Lattice?

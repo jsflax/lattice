@@ -52,11 +52,11 @@ struct IntegerAuditWireTests {
     }
 
     @Test func managedAuditInsertAndUpdatePreserveSigned64AcrossTwoReceivers() throws {
-        let source = try Lattice(IntegerAuditWireRow.self, configuration: .init(storage: .memory()))
+        let source = try Lattice(IntegerAuditWireRow.self, configuration: .init(storage: .memory(), localHistory: .fullAuditLog))
         defer { source.close() }
-        let relay = try Lattice(IntegerAuditWireRow.self, configuration: .init(storage: .memory()))
+        let relay = try Lattice(IntegerAuditWireRow.self, configuration: .init(storage: .memory(), localHistory: .fullAuditLog))
         defer { relay.close() }
-        let target = try Lattice(IntegerAuditWireRow.self, configuration: .init(storage: .memory()))
+        let target = try Lattice(IntegerAuditWireRow.self, configuration: .init(storage: .memory(), localHistory: .fullAuditLog))
         defer { target.close() }
         var rows: [IntegerAuditWireRow] = []
         var expected: [UUID: Int64] = [:]

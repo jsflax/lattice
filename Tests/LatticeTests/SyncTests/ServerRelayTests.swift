@@ -497,7 +497,7 @@ private final class RelayAdmissionGate: @unchecked Sendable {
 final class ServerRelayTests: BaseTest {
 
     private func donorEntries(_ body: (Lattice) throws -> Void) throws -> [AuditLog] {
-        let donor = try testLattice(SimpleSyncObject.self)
+        let donor = try testFullAuditLattice(SimpleSyncObject.self)
         try body(donor)
         return Array(donor.eventsAfter(globalId: nil))
     }
@@ -783,7 +783,7 @@ final class ServerRelayTests: BaseTest {
             try #require(setupsReady)
 
             // INSERT passes.
-            let donor = try testLattice(SimpleSyncObject.self)
+            let donor = try testFullAuditLattice(SimpleSyncObject.self)
             let obj = SimpleSyncObject(value: 90, floatValue: 1)
             try donor.add(obj)
             let insertEntries = Array(donor.eventsAfter(globalId: nil))
@@ -805,13 +805,14 @@ final class ServerRelayTests: BaseTest {
             try? await Task.sleep(nanoseconds: 300_000_000)
             #expect(peer.count(of: "auditLog") == peerFramesBefore)
             let channelDB = try Lattice(SimpleSyncObject.self, configuration: .init(
-                fileURL: harness.storageURL.appending(path: "group-g1.sqlite")))
+                fileURL: harness.storageURL.appending(path: "group-g1.sqlite"),
+                localHistory: .fullAuditLog))
             #expect(channelDB.objects(SimpleSyncObject.self).contains { $0.value == 90 })
         }
     }
 
     @Test func legacyUploadAboveOutboundLimitIsStoredAndOutboundStaysBounded() async throws {
-        let donor = try testLattice(SyncChild.self)
+        let donor = try testFullAuditLattice(SyncChild.self)
         defer { donor.close() }
         let payload = String(repeating: "x", count: 600 * 1024)
         try donor.withTransaction {
@@ -862,7 +863,8 @@ final class ServerRelayTests: BaseTest {
             #expect(!reader.isClosed)
 
             let persisted = try Lattice(SyncChild.self, configuration: .init(
-                fileURL: harness.storageURL.appending(path: "group-legacy.sqlite")))
+                fileURL: harness.storageURL.appending(path: "group-legacy.sqlite"),
+                localHistory: .fullAuditLog))
             defer { persisted.close() }
             #expect(persisted.objects(SyncChild.self).count == expected.count)
             #expect(persisted.objects(SyncChild.self).allSatisfy { $0.name == payload })
@@ -872,7 +874,7 @@ final class ServerRelayTests: BaseTest {
 
     @Test(arguments: [false, true])
     func oversizedLegacyRowReachesFreshAndLiveReaders(observerPush: Bool) async throws {
-        let donor = try testLattice(SyncChild.self)
+        let donor = try testFullAuditLattice(SyncChild.self)
         defer { donor.close() }
         let payload = String(repeating: "x", count: 5 * 1024 * 1024)
         try donor.add(SyncChild(name: payload))
@@ -1200,7 +1202,7 @@ final class ServerRelayTests: BaseTest {
         try await withRelayHarness(harness) {
             let a = try await harness.connect(pathSuffix: "sync/group/g1", user: UUID())
 
-            let donor = try testLattice(SimpleSyncObject.self)
+            let donor = try testFullAuditLattice(SimpleSyncObject.self)
             let first = SimpleSyncObject(value: 1, floatValue: 1)
             let second = SimpleSyncObject(value: 2, floatValue: 1)
             try donor.add(first)
@@ -1417,7 +1419,7 @@ final class ServerRelayTests: BaseTest {
             try #require(setupsReady)
 
             // Build a REAL delete entry, then smuggle it behind junk.
-            let donor = try testLattice(SimpleSyncObject.self)
+            let donor = try testFullAuditLattice(SimpleSyncObject.self)
             let obj = SimpleSyncObject(value: 55, floatValue: 1)
             try donor.add(obj)
             let inserts = Array(donor.eventsAfter(globalId: nil))
@@ -1490,7 +1492,8 @@ final class ServerRelayTests: BaseTest {
             #expect(a.acks.count == ackCountAfterInsert)
             #expect(peer.count(of: "auditLog") == peerFramesAfterInsert)
             let channelDB = try Lattice(SimpleSyncObject.self, configuration: .init(
-                fileURL: harness.storageURL.appending(path: "group-g1.sqlite")))
+                fileURL: harness.storageURL.appending(path: "group-g1.sqlite"),
+                localHistory: .fullAuditLog))
             #expect(channelDB.objects(SimpleSyncObject.self).contains { $0.value == 55 })
         }
     }
@@ -1550,7 +1553,8 @@ final class ServerRelayTests: BaseTest {
             #expect(a.acks.count == acksBeforeKick)
             #expect(peer.count(of: "auditLog") == peerFramesBeforeKick)
             let channelDB = try Lattice(SimpleSyncObject.self, configuration: .init(
-                fileURL: harness.storageURL.appending(path: "group-g1.sqlite")))
+                fileURL: harness.storageURL.appending(path: "group-g1.sqlite"),
+                localHistory: .fullAuditLog))
             #expect(!channelDB.objects(SimpleSyncObject.self).contains { $0.value == 99 })
             // The surviving member is unaffected.
             let survivorEntries = try donorEntries { try $0.add(SimpleSyncObject(value: 12, floatValue: 1)) }

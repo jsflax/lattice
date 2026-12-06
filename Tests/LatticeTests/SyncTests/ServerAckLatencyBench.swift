@@ -390,7 +390,7 @@ final class ServerAckLatencyBench: BaseTest {
         // Donor lattice produces the audit entries (INSERTs of the sync
         // tests' SimpleSyncObject). One warmup entry first, then N bench
         // entries, split by globalId watermark.
-        let donor = try testLattice(SimpleSyncObject.self)
+        let donor = try testFullAuditLattice(SimpleSyncObject.self)
         try donor.add(SimpleSyncObject(value: -1, floatValue: 0))
         let warmupEntries = Array(donor.eventsAfter(globalId: nil))
         let warmupIds = Set(warmupEntries.compactMap(\.globalId))
