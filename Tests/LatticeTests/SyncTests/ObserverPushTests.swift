@@ -379,7 +379,7 @@ private func makePushFrame(entries: [AuditLog]) throws -> [UInt8] {
 final class ObserverPushTests: BaseTest {
 
     private func donorEntries(_ body: (Lattice) throws -> Void) throws -> [AuditLog] {
-        let donor = try testLattice(SimpleSyncObject.self)
+        let donor = try testFullAuditLattice(SimpleSyncObject.self)
         try body(donor)
         return Array(donor.eventsAfter(globalId: nil))
     }

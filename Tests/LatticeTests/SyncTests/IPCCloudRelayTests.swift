@@ -47,6 +47,7 @@ actor IPCCloudRelayTests {
     /// Create a plain observer config by stripping IPC/WSS targets.
     private func observerConfig(from config: Lattice.Configuration) -> Lattice.Configuration {
         var c = config
+        c.localHistory = .fullAuditLog
         c.ipcTargets = nil
         c.wssEndpoint = nil
         c.authorizationToken = nil

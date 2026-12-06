@@ -35,6 +35,7 @@ actor ReplicationSlotTests {
 
     private func observerConfig(from config: Lattice.Configuration) -> Lattice.Configuration {
         var c = config
+        c.localHistory = .fullAuditLog
         c.ipcTargets = nil
         return c
     }

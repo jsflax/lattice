@@ -94,6 +94,7 @@ actor EngramIntegrationTests {
     /// Strip sync targets from config for plain DB observer.
     private func observerConfig(from config: Lattice.Configuration) -> Lattice.Configuration {
         var c = config
+        c.localHistory = .fullAuditLog
         c.ipcTargets = nil
         c.wssEndpoint = nil
         c.authorizationToken = nil
@@ -329,6 +330,7 @@ actor EngramSyncRealismTests {
     /// Strip sync targets from config for plain DB observer.
     private func observerConfig(from config: Lattice.Configuration) -> Lattice.Configuration {
         var c = config
+        c.localHistory = .fullAuditLog
         c.ipcTargets = nil
         c.wssEndpoint = nil
         c.authorizationToken = nil

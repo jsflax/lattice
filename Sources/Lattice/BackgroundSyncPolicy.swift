@@ -17,6 +17,11 @@ extension Lattice.Configuration {
     internal func withoutBackgroundTaskOwnership(queryOnly: Bool = false) -> Self {
         var copy = self
         if backgroundSync != nil || backgroundSyncManaged {
+            // Preserve the parent's effective LocalHistoryMode (e.g. Sync v1's
+            // auto-promoted `.fullAuditLog`) before stripping transport targets
+            // so a derived handle never downgrades the store's audit triggers
+            // to header-only on open.
+            copy.localHistory = self.effectiveLocalHistory
             copy.syncStartup = .deferred
             copy.backgroundSyncManaged = true
             // The inherited owner uploads this file. A derived reader never
@@ -26,6 +31,12 @@ extension Lattice.Configuration {
             copy.authorizationToken = nil
             copy.pinnedServerCertificateSHA256 = nil
             copy.ipcTargets = nil
+        } else if queryOnly {
+            // Query-only callers (`changeStream`, `changeHeaders`, `attaching`)
+            // strip `wssEndpoint`/`ipcTargets` on the returned copy; pin the
+            // parent's effective LocalHistoryMode first so opening the query
+            // handle on a Sync v1 store cannot overwrite its full-audit triggers.
+            copy.localHistory = self.effectiveLocalHistory
         }
         copy.backgroundSync = nil
         return copy

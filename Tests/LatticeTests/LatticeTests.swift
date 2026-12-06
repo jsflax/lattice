@@ -570,14 +570,14 @@ class LatticeTests: BaseTest {
     }
     
     @Test(.timeLimit(.minutes(5))) func testResults_Observe() async throws {
-        let lattice = try testLattice(path: path, Person.self, Dog.self)
+        let lattice = try testFullAuditLattice(path: path, Person.self, Dog.self)
 
         var insertHitCount = 0
         var deleteHitCount = 0
 
         let person = Person()
         person.name = "Test"
-        var checkedContinuation: CheckedContinuation<Void, Never>?
+        let checkedContinuation = LockedBox<CheckedContinuation<Void, Never>?>(nil)
         let expectedName = Unsafe<String>()
         let block = { (change: CollectionChange) -> Void in
             switch change {
@@ -590,13 +590,17 @@ class LatticeTests: BaseTest {
             case .delete(_):
                 deleteHitCount += 1
             }
-            checkedContinuation?.resume()
-            checkedContinuation = nil
+            let continuation = checkedContinuation.withLock { box -> CheckedContinuation<Void, Never>? in
+                let current = box
+                box = nil
+                return current
+            }
+            continuation?.resume()
         }
         var cancellable: AnyCancellable?
         expectedName.value = person.name
         await withCheckedContinuation { continuation in
-            checkedContinuation = continuation
+            checkedContinuation.withLock { $0 = continuation }
             cancellable = lattice.objects(Person.self).observe(block)
             autoreleasepool {
                 try! lattice.add(person)
@@ -606,7 +610,7 @@ class LatticeTests: BaseTest {
         #expect(insertHitCount == 1)
         #expect(deleteHitCount == 0)
         await withCheckedContinuation { continuation in
-            checkedContinuation = continuation
+            checkedContinuation.withLock { $0 = continuation }
             cancellable = lattice.objects(Person.self).observe(block)
             autoreleasepool {
                 #expect(lattice.delete(person))
@@ -621,7 +625,7 @@ class LatticeTests: BaseTest {
         expectedName.value = person2.name
         var cancellable2: AnyCancellable?
         await withCheckedContinuation { continuation in
-            checkedContinuation = continuation
+            checkedContinuation.withLock { $0 = continuation }
             cancellable = lattice.objects(Person.self)
                 .where({ [name = person2.name] in
                     $0.name == name
@@ -644,7 +648,7 @@ class LatticeTests: BaseTest {
         #expect(insertHitCount == 2)
 
         await withCheckedContinuation { continuation in
-            checkedContinuation = continuation
+            checkedContinuation.withLock { $0 = continuation }
             cancellable = lattice.objects(Person.self)
                 .where({ [name = person2.name] in
                     $0.name == name

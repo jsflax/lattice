@@ -95,6 +95,7 @@ actor IPCSyncTests {
     /// This opens a plain DB connection (no new IPC endpoints) to the same file.
     private func observerConfig(from config: Lattice.Configuration) -> Lattice.Configuration {
         var c = config
+        c.localHistory = .fullAuditLog
         c.ipcTargets = nil
         return c
     }

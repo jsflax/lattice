@@ -111,4 +111,28 @@ struct BackgroundSyncPolicyTests {
         #expect(first == second)
         #expect(first.hashValue == second.hashValue)
     }
+
+    @Test func derivedQueryAndBackgroundReadersPreserveSyncV1FullAuditLog() {
+        let managed = Lattice.Configuration(
+            fileURL: URL(fileURLWithPath: "/unused/sync-v1-bg.sqlite"),
+            authorizationToken: "fixture",
+            wssEndpoint: URL(string: "ws://localhost/sync"),
+            backgroundSync: .appRefresh(identifier: identifier)
+        )
+        #expect(managed.effectiveLocalHistory == .fullAuditLog)
+        let derivedManaged = managed.withoutBackgroundTaskOwnership()
+        #expect(derivedManaged.wssEndpoint == nil)
+        #expect(derivedManaged.effectiveLocalHistory == .fullAuditLog)
+
+        let liveSync = Lattice.Configuration(
+            fileURL: URL(fileURLWithPath: "/unused/sync-v1-live.sqlite"),
+            authorizationToken: "fixture",
+            wssEndpoint: URL(string: "ws://localhost/sync")
+        )
+        #expect(liveSync.effectiveLocalHistory == .fullAuditLog)
+        var queryOnly = liveSync.withoutBackgroundTaskOwnership(queryOnly: true)
+        queryOnly.wssEndpoint = nil
+        queryOnly.ipcTargets = nil
+        #expect(queryOnly.effectiveLocalHistory == .fullAuditLog)
+    }
 }

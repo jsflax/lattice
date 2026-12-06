@@ -1,6 +1,16 @@
 # Changelog
 
-## [4.0.2] - 2026-12-05
+## [4.0.2] - 2026-12-06
+
+### Fixed
+
+- Preserve `effectiveLocalHistory` (including Sync v1 auto-promoted `.fullAuditLog`)
+  in `Lattice.Configuration.withoutBackgroundTaskOwnership(queryOnly:)` so secondary
+  query and background reader handles (`changeStream`, `changeHeaders`, `attaching`,
+  `LatticeActor`, `ThreadSafeReference`) never overwrite live Sync v1 full-audit
+  triggers with header-only triggers on open.
+- Fix Swift 6.3 `@testable` cached-backend lookup compatibility (`Lattice._cached(backend:)`)
+  and update legacy Sync v1 test fixtures for explicit `.fullAuditLog` history.
 
 ### Changed
 

@@ -55,7 +55,7 @@ actor DeferredSyncTests {
     private func checkCachedRowsAndReconnect() async throws {
         let path = directory.appendingPathComponent("client.sqlite")
         do {
-            let seed = try Lattice(DeferredSyncItem.self, configuration: .init(fileURL: path))
+            let seed = try Lattice(DeferredSyncItem.self, configuration: .init(fileURL: path, localHistory: .fullAuditLog))
             defer { seed.close() }
             try seed.add(DeferredSyncItem("cached"))
         }

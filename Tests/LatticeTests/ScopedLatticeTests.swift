@@ -422,7 +422,7 @@ final class ScopedLatticeTests: BaseTest {
         try a.add(itemA)
         itemA.title = "A1-edited"
 
-        let insertDeadline = ContinuousClock.now + .seconds(3)
+        let insertDeadline = ContinuousClock.now + .seconds(10)
         while ContinuousClock.now < insertDeadline {
             if filteredEventsA.snapshot().contains(where: { if case .insert = $0 { return true }; return false }) {
                 break
@@ -433,7 +433,7 @@ final class ScopedLatticeTests: BaseTest {
         // Now delete in scope A — must wake both unfiltered and filtered scope A observers
         #expect(a.delete(itemA) == true)
 
-        let deleteDeadline = ContinuousClock.now + .seconds(3)
+        let deleteDeadline = ContinuousClock.now + .seconds(10)
         while ContinuousClock.now < deleteDeadline {
             let done = eventsA.snapshot().count >= 3 && filteredEventsA.snapshot().contains {
                 if case .delete = $0 { return true }

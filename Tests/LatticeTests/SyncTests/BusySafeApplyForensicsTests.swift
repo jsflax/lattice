@@ -431,7 +431,7 @@ private final class ExternalWriteLock: @unchecked Sendable {
 /// Rows present in the channel file, read with a throwaway handle after the
 /// relay has been shut down.
 private func rowCount(inChannelFile url: URL) throws -> (rows: Int, audit: Int) {
-    let l = try Lattice(for: [SimpleSyncObject.self], configuration: .init(fileURL: url))
+    let l = try Lattice(for: [SimpleSyncObject.self], configuration: .init(fileURL: url, isReadOnly: true))
     return (l.objects(SimpleSyncObject.self).count, l.objects(AuditLog.self).count)
 }
 

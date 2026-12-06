@@ -22,7 +22,8 @@ actor NIORelaySyncTests {
     init() {
         lattice_set_log_level(lattice.log_level.info)
         serverLatticeConfig = .init(fileURL: testTemporaryDirectory
-            .appending(path: "\(String.random(length: 32)).sqlite"))
+            .appending(path: "\(String.random(length: 32)).sqlite"),
+            localHistory: .fullAuditLog)
         config1 = .init(fileURL: testTemporaryDirectory
             .appending(path: "\(String.random(length: 32)).sqlite"))
         config2 = .init(fileURL: testTemporaryDirectory
